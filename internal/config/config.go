@@ -24,6 +24,7 @@ type ServerConfig struct {
 	KafkaBrokers             []string
 	KafkaReadyTopic          string
 	KafkaReadyPartitions     int32
+	KafkaDeliveryTimeout     time.Duration
 	RedisAddr                string
 	RedisPassword            string
 	RedisDB                  int
@@ -80,6 +81,7 @@ func LoadServerConfig() (ServerConfig, error) {
 		KafkaBrokers:             envCSV("FERRY_KAFKA_BROKERS", []string{"localhost:9092"}),
 		KafkaReadyTopic:          envString("FERRY_KAFKA_READY_TOPIC", "ferry.tasks.ready"),
 		KafkaReadyPartitions:     12,
+		KafkaDeliveryTimeout:     10 * time.Second,
 		RedisAddr:                envString("FERRY_REDIS_ADDR", "localhost:6379"),
 		RedisPassword:            envString("FERRY_REDIS_PASSWORD", ""),
 		RedisDB:                  0,
@@ -100,6 +102,9 @@ func LoadServerConfig() (ServerConfig, error) {
 
 	var err error
 	if cfg.KafkaReadyPartitions, err = envInt32("FERRY_KAFKA_READY_PARTITIONS", cfg.KafkaReadyPartitions); err != nil {
+		return ServerConfig{}, err
+	}
+	if cfg.KafkaDeliveryTimeout, err = envDuration("FERRY_KAFKA_DELIVERY_TIMEOUT", cfg.KafkaDeliveryTimeout); err != nil {
 		return ServerConfig{}, err
 	}
 	if cfg.RedisDB, err = envInt("FERRY_REDIS_DB", cfg.RedisDB); err != nil {
@@ -190,6 +195,12 @@ func (c ServerConfig) validate() error {
 	}
 	if c.OutboxBatchTimeout <= 0 {
 		return fmt.Errorf("FERRY_OUTBOX_BATCH_TIMEOUT must be > 0")
+	}
+	if c.KafkaDeliveryTimeout <= 0 {
+		return fmt.Errorf("FERRY_KAFKA_DELIVERY_TIMEOUT must be > 0")
+	}
+	if c.KafkaDeliveryTimeout < c.OutboxBatchTimeout {
+		return fmt.Errorf("FERRY_KAFKA_DELIVERY_TIMEOUT must be >= FERRY_OUTBOX_BATCH_TIMEOUT")
 	}
 	if c.DelayedPollInterval <= 0 {
 		return fmt.Errorf("FERRY_DELAYED_POLL_INTERVAL must be > 0")

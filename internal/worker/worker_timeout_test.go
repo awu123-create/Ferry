@@ -1,0 +1,324 @@
+package worker_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"go.uber.org/zap"
+
+	"github.com/awu123-create/ferry/internal/domain"
+	"github.com/awu123-create/ferry/internal/worker"
+)
+
+func TestWorker_PreExtendStepsAndContentionShareInitialLockDeadline(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+
+	t.Run("early_arrival_shares_pre_extend_deadline_below_15s_lock", func(t *testing.T) {
+		ep, task := mustNewTaskFixture(t, true)
+		task.CreatedAt = now
+		task.NextRunAt = now.Add(30 * time.Second)
+		task.DeadlineAt = now.Add(time.Hour)
+
+		stream := newFakeReadyStream()
+		tasks := newFakeTaskStore()
+		tasks.tasks[task.ID] = task
+		endpoints := &fakeEndpointReader{endpoints: map[uuid.UUID]domain.Endpoint{ep.ID: ep}}
+		locker := newFakeLocker()
+		delayed := &fakeDelayedScheduler{}
+
+		w, err := worker.NewWorker(zap.NewNop(), stream, tasks, endpoints, locker, delayed, &fakeSender{}, worker.Config{
+			Clock: func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewWorker failed: %v", err)
+		}
+
+		start := time.Now()
+		if err := w.ProcessDelivery(context.Background(), stream.newDelivery(task.ID)); err != nil {
+			t.Fatalf("ProcessDelivery(early) failed: %v", err)
+		}
+		after := time.Now()
+
+		if !locker.acquireHasDeadline || !tasks.getHasDeadline || !endpoints.getHasDeadline || !delayed.scheduleHasDeadline || !locker.releaseHasDeadline {
+			t.Fatalf("expected deadlines on all pre-extend steps: acquire=%v getTask=%v getEp=%v sched=%v release=%v",
+				locker.acquireHasDeadline, tasks.getHasDeadline, endpoints.getHasDeadline, delayed.scheduleHasDeadline, locker.releaseHasDeadline)
+		}
+		if !locker.acquireDeadline.Equal(tasks.getDeadline) ||
+			!tasks.getDeadline.Equal(endpoints.getDeadline) ||
+			!endpoints.getDeadline.Equal(delayed.scheduleDeadline) {
+			t.Fatalf("expected pre-extend steps to share exact deadline: acquire=%v getTask=%v getEp=%v sched=%v",
+				locker.acquireDeadline, tasks.getDeadline, endpoints.getDeadline, delayed.scheduleDeadline)
+		}
+		if locker.acquireDeadline.Sub(start) < 11250*time.Millisecond || locker.acquireDeadline.Sub(after) >= 15*time.Second {
+			t.Fatalf("expected pre-extend deadline = start + 11.25s (< 15s), got [%v, %v]",
+				locker.acquireDeadline.Sub(after), locker.acquireDeadline.Sub(start))
+		}
+		if locker.releaseDeadline.After(locker.acquireDeadline) {
+			t.Fatalf("expected release deadline (%v) <= pre-extend deadline (%v)", locker.releaseDeadline, locker.acquireDeadline)
+		}
+	})
+
+	t.Run("contention_path_bounds_pg_and_redis_with_shared_deadline", func(t *testing.T) {
+		ep, task := mustNewTaskFixture(t, true)
+		stream := newFakeReadyStream()
+		tasks := newFakeTaskStore()
+		tasks.tasks[task.ID] = task
+		endpoints := &fakeEndpointReader{endpoints: map[uuid.UUID]domain.Endpoint{ep.ID: ep}}
+		locker := newFakeLocker()
+		locker.held[task.ID] = "other-worker"
+		delayed := &fakeDelayedScheduler{}
+
+		w, err := worker.NewWorker(zap.NewNop(), stream, tasks, endpoints, locker, delayed, &fakeSender{}, worker.Config{
+			Clock: func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewWorker failed: %v", err)
+		}
+
+		start := time.Now()
+		if err := w.ProcessDelivery(context.Background(), stream.newDelivery(task.ID)); err != nil {
+			t.Fatalf("ProcessDelivery(contention) failed: %v", err)
+		}
+		after := time.Now()
+		if !locker.acquireHasDeadline || !tasks.getHasDeadline || !delayed.deferHasDeadline {
+			t.Fatalf("expected bounded deadlines on contention path: acquire=%v getTask=%v defer=%v",
+				locker.acquireHasDeadline, tasks.getHasDeadline, delayed.deferHasDeadline)
+		}
+		if !locker.acquireDeadline.Equal(tasks.getDeadline) || !tasks.getDeadline.Equal(delayed.deferDeadline) {
+			t.Fatalf("expected contention steps to share exact deadline: acquire=%v getTask=%v defer=%v",
+				locker.acquireDeadline, tasks.getDeadline, delayed.deferDeadline)
+		}
+		if locker.acquireDeadline.Sub(start) < 11250*time.Millisecond || locker.acquireDeadline.Sub(after) >= 15*time.Second {
+			t.Fatalf("expected contention deadline = start + 11.25s (< 15s), got [%v, %v]",
+				locker.acquireDeadline.Sub(after), locker.acquireDeadline.Sub(start))
+		}
+	})
+}
+
+func TestWorker_PostExtendSharedBudgetPreservesEndpointTimeoutAndCapsSlowSave(t *testing.T) {
+	t.Run("max_60s_endpoint_not_truncated_and_extend_keeps_tighter_pre_deadline", func(t *testing.T) {
+		ep, task := mustNewTaskFixture(t, true)
+		ep.TimeoutMs = domain.MaxEndpointTimeoutMs // 60s
+
+		stream := newFakeReadyStream()
+		tasks := newFakeTaskStore()
+		tasks.tasks[task.ID] = task
+		endpoints := &fakeEndpointReader{endpoints: map[uuid.UUID]domain.Endpoint{ep.ID: ep}}
+		locker := newFakeLocker()
+
+		var sendDeadline time.Time
+		var sendHasDeadline bool
+		sender := &fakeSender{
+			sendFn: func(ctx context.Context, _ domain.DeliveryRequest) domain.DeliveryResult {
+				sendDeadline, sendHasDeadline = ctx.Deadline()
+				return domain.DeliveryResult{HTTPStatus: 200, DurationMs: 10, ErrorKind: domain.AttemptErrorNone}
+			},
+		}
+
+		const lockGrace = 15 * time.Second
+		w, err := worker.NewWorker(zap.NewNop(), stream, tasks, endpoints, locker, &fakeDelayedScheduler{}, sender, worker.Config{
+			LockGrace: lockGrace,
+		})
+		if err != nil {
+			t.Fatalf("NewWorker failed: %v", err)
+		}
+
+		start := time.Now()
+		if err := w.ProcessDelivery(context.Background(), stream.newDelivery(task.ID)); err != nil {
+			t.Fatalf("ProcessDelivery failed: %v", err)
+		}
+		after := time.Now()
+
+		if !locker.extendHasDeadline || !sendHasDeadline || !tasks.saveOutcomeHasDeadline || !locker.releaseHasDeadline {
+			t.Fatalf("expected deadlines on extend & post-extend steps: extend=%v send=%v save=%v release=%v",
+				locker.extendHasDeadline, sendHasDeadline, tasks.saveOutcomeHasDeadline, locker.releaseHasDeadline)
+		}
+		// postBudget(71.25s) > preBudget(11.25s)：ExtendExecutionLock 必须沿用更紧的 preDeadline。
+		if !locker.extendDeadline.Equal(locker.acquireDeadline) {
+			t.Fatalf("expected ExtendExecutionLock to keep tighter preDeadline %v, got %v",
+				locker.acquireDeadline, locker.extendDeadline)
+		}
+		if !sendDeadline.Equal(tasks.saveOutcomeDeadline) {
+			t.Fatalf("expected Send and SaveDeliveryOutcome to share exact post-extend deadline: send=%v save=%v",
+				sendDeadline, tasks.saveOutcomeDeadline)
+		}
+		// epTimeout=60s + 0.75*15s = 71.25s：绝不能被压到 60s 以下误杀合法慢端点，也必须严格小于 75s 锁租期。
+		if sendDeadline.Sub(start) <= 60*time.Second || sendDeadline.Sub(after) >= 75*time.Second {
+			t.Fatalf("expected post-extend budget in (60s, 75s), got [%v, %v]",
+				sendDeadline.Sub(after), sendDeadline.Sub(start))
+		}
+		if releaseBudget := locker.releaseDeadline.Sub(after); releaseBudget > 5*time.Second {
+			t.Fatalf("expected release lock capped by lockReleaseTimeout (<= 5s), got %v", releaseBudget)
+		}
+	})
+
+	t.Run("short_lock_grace_clamps_extend_and_aborts_slow_save_before_lock_expiry", func(t *testing.T) {
+		ep, task := mustNewTaskFixture(t, true)
+		ep.TimeoutMs = domain.MinEndpointTimeoutMs // 100ms
+
+		stream := newFakeReadyStream()
+		tasks := newFakeTaskStore()
+		tasks.tasks[task.ID] = task
+		endpoints := &fakeEndpointReader{endpoints: map[uuid.UUID]domain.Endpoint{ep.ID: ep}}
+		locker := newFakeLocker()
+
+		sender := &fakeSender{
+			sendFn: func(_ context.Context, _ domain.DeliveryRequest) domain.DeliveryResult {
+				time.Sleep(50 * time.Millisecond)
+				return domain.DeliveryResult{HTTPStatus: 200, DurationMs: 50, ErrorKind: domain.AttemptErrorNone}
+			},
+		}
+		tasks.onSaveOutcome = func(ctx context.Context) error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+				return errors.New("save outcome ctx was not cancelled before lock expiry")
+			}
+		}
+
+		const lockGrace = 80 * time.Millisecond // deliveryLockTTL = 180ms, postBudget = 160ms (< 11.25s preBudget)
+		w, err := worker.NewWorker(zap.NewNop(), stream, tasks, endpoints, locker, &fakeDelayedScheduler{}, sender, worker.Config{
+			LockGrace: lockGrace,
+		})
+		if err != nil {
+			t.Fatalf("NewWorker failed: %v", err)
+		}
+
+		start := time.Now()
+		err = w.ProcessDelivery(context.Background(), stream.newDelivery(task.ID))
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected SaveDeliveryOutcome cancelled by context.DeadlineExceeded, got %v", err)
+		}
+		// postBudget(160ms) < preBudget(11.25s)：ExtendExecutionLock 与 SaveDeliveryOutcome 共享更紧的 postDeadline。
+		if !locker.extendHasDeadline || !locker.extendDeadline.Equal(tasks.saveOutcomeDeadline) {
+			t.Fatalf("expected ExtendExecutionLock clamped to tighter postDeadline: extend=%v save=%v",
+				locker.extendDeadline, tasks.saveOutcomeDeadline)
+		}
+		if elapsed >= 600*time.Millisecond {
+			t.Fatalf("expected slow save aborted promptly at postBudget (160ms), took %v", elapsed)
+		}
+		if len(stream.acked) != 0 {
+			t.Fatalf("expected no ack when SaveDeliveryOutcome timed out, acked=%d", len(stream.acked))
+		}
+	})
+
+	t.Run("stalled_extend_cancelled_by_tighter_post_deadline", func(t *testing.T) {
+		ep, task := mustNewTaskFixture(t, true)
+		ep.TimeoutMs = domain.MinEndpointTimeoutMs // 100ms
+
+		stream := newFakeReadyStream()
+		tasks := newFakeTaskStore()
+		tasks.tasks[task.ID] = task
+		endpoints := &fakeEndpointReader{endpoints: map[uuid.UUID]domain.Endpoint{ep.ID: ep}}
+		locker := newFakeLocker()
+		locker.onExtend = func(ctx context.Context) (bool, error) {
+			select {
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-time.After(time.Second):
+				return false, errors.New("extend ctx was not cancelled by tighter postDeadline")
+			}
+		}
+		sender := &fakeSender{}
+
+		// postBudget = 100ms + 60ms = 160ms << 11.25s preBudget：卡死的续期不得阻塞整段 11.25s。
+		w, err := worker.NewWorker(zap.NewNop(), stream, tasks, endpoints, locker, &fakeDelayedScheduler{}, sender, worker.Config{
+			LockGrace: 80 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewWorker failed: %v", err)
+		}
+
+		start := time.Now()
+		err = w.ProcessDelivery(context.Background(), stream.newDelivery(task.ID))
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected stalled ExtendExecutionLock cancelled by context.DeadlineExceeded, got %v", err)
+		}
+		if elapsed >= 600*time.Millisecond {
+			t.Fatalf("expected stalled ExtendExecutionLock aborted at postDeadline (160ms), took %v", elapsed)
+		}
+		if sender.calls.Load() != 0 {
+			t.Fatalf("expected 0 HTTP send calls after cancelled extend, got %d", sender.calls.Load())
+		}
+	})
+
+	t.Run("exhausted_post_budget_during_extend_skips_http_send", func(t *testing.T) {
+		ep, task := mustNewTaskFixture(t, true)
+		ep.TimeoutMs = domain.MinEndpointTimeoutMs // 100ms
+
+		stream := newFakeReadyStream()
+		tasks := newFakeTaskStore()
+		tasks.tasks[task.ID] = task
+		endpoints := &fakeEndpointReader{endpoints: map[uuid.UUID]domain.Endpoint{ep.ID: ep}}
+		locker := newFakeLocker()
+		locker.onExtend = func(_ context.Context) (bool, error) {
+			// 模拟 Redis 响应在 postDeadline（130ms）已过瞬间刚返回成功：postCtx.Err() 兜底拦截，绝不再发起出站 HTTP。
+			time.Sleep(160 * time.Millisecond)
+			return true, nil
+		}
+		sender := &fakeSender{}
+
+		w, err := worker.NewWorker(zap.NewNop(), stream, tasks, endpoints, locker, &fakeDelayedScheduler{}, sender, worker.Config{
+			LockGrace: 40 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewWorker failed: %v", err)
+		}
+
+		err = w.ProcessDelivery(context.Background(), stream.newDelivery(task.ID))
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded when post budget exhausted during extend, got %v", err)
+		}
+		if sender.calls.Load() != 0 {
+			t.Fatalf("expected 0 HTTP send calls after exhausted lock budget, got %d", sender.calls.Load())
+		}
+	})
+
+	t.Run("shutdown_cancel_caps_release_lock_to_lock_release_timeout", func(t *testing.T) {
+		ep, task := mustNewTaskFixture(t, true)
+		ep.TimeoutMs = domain.MaxEndpointTimeoutMs // 60s -> postBudget 71.25s
+
+		stream := newFakeReadyStream()
+		tasks := newFakeTaskStore()
+		tasks.tasks[task.ID] = task
+		endpoints := &fakeEndpointReader{endpoints: map[uuid.UUID]domain.Endpoint{ep.ID: ep}}
+		locker := newFakeLocker()
+
+		drainCtx, cancelDrain := context.WithCancel(t.Context())
+		var cancelledAt time.Time
+		sender := &fakeSender{
+			sendFn: func(ctx context.Context, _ domain.DeliveryRequest) domain.DeliveryResult {
+				cancelledAt = time.Now()
+				cancelDrain()
+				<-ctx.Done()
+				return domain.DeliveryResult{ErrorKind: domain.AttemptErrorTimeout, ErrorMessage: ctx.Err().Error()}
+			},
+		}
+		tasks.onSaveOutcome = func(ctx context.Context) error {
+			return ctx.Err()
+		}
+
+		w, err := worker.NewWorker(zap.NewNop(), stream, tasks, endpoints, locker, &fakeDelayedScheduler{}, sender, worker.Config{
+			LockGrace: 15 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewWorker failed: %v", err)
+		}
+
+		if err := w.ProcessDelivery(drainCtx, stream.newDelivery(task.ID)); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled after drain cancel, got %v", err)
+		}
+		if locker.releaseCtxErr != nil {
+			t.Fatalf("expected defer ReleaseExecutionLock to use non-cancelled ctx on shutdown, got %v", locker.releaseCtxErr)
+		}
+		if releaseBudget := locker.releaseDeadline.Sub(cancelledAt); releaseBudget <= 0 || releaseBudget > 5500*time.Millisecond {
+			t.Fatalf("expected shutdown release budget capped at <= 5s (not 71s), got %v", releaseBudget)
+		}
+	})
+}

@@ -43,7 +43,8 @@ func (c *Client) AcquireExecutionLock(ctx context.Context, taskID uuid.UUID, ttl
 	}
 	token := id.String()
 
-	acquired, err := c.rdb.SetNX(ctx, executionLockKey(taskID), token, ttl).Result()
+	lockTTL := time.Duration(ceilDurationMillis(ttl)) * time.Millisecond
+	acquired, err := c.rdb.SetNX(ctx, executionLockKey(taskID), token, lockTTL).Result()
 	if err != nil {
 		return "", false, fmt.Errorf("acquire execution lock: %w", err)
 	}

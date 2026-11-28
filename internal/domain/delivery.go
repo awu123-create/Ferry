@@ -88,3 +88,13 @@ type DelayedLeaseBatch struct {
 	TaskIDs      []uuid.UUID
 	LeaseUntilMs int64
 }
+
+// ExecutionLockBudget 计算持有有效期为 ttl 的 Execution Lock 时，整条多步 I/O 链路可共享的总超时预算（75% TTL）。
+// 对 ttl >= 2ns 严格小于 ttl，为收尾留出至少 25% 安全余量；对非正时长返回 0。
+func ExecutionLockBudget(ttl time.Duration) time.Duration {
+	if ttl <= 0 {
+		return 0
+	}
+	margin := max(ttl/4, time.Nanosecond)
+	return max(ttl-margin, time.Nanosecond)
+}

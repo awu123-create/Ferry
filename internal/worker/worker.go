@@ -232,9 +232,14 @@ pollLoop:
 func (w *Worker) ProcessDelivery(ctx context.Context, delivery domain.ReadyDelivery) error {
 	ctx = logger.WithTaskID(ctx, delivery.TaskID)
 
+	// 续期前窗口（含撞锁路径）统一共享严格小于 initialExecutionLockTTL 的截止时间，
+	// 防止抢锁后的读库、回写、预检或撞锁处理在锁过期后继续执行或因依赖卡死永久占槽。
+	preCtx, cancelPre := context.WithTimeout(ctx, domain.ExecutionLockBudget(initialExecutionLockTTL))
+	defer cancelPre()
+
 	// Step A：先以短租约抢占 Redis 执行互斥锁，确保后续读取到最新任务快照；
 	// 读取到 Endpoint 实际 timeout_ms 后再按 timeout_ms + LockGrace 续期。
-	token, acquired, err := w.locker.AcquireExecutionLock(ctx, delivery.TaskID, initialExecutionLockTTL)
+	token, acquired, err := w.locker.AcquireExecutionLock(preCtx, delivery.TaskID, initialExecutionLockTTL)
 	if err != nil {
 		return fmt.Errorf("acquire execution lock: %w", err)
 	}
@@ -242,7 +247,7 @@ func (w *Worker) ProcessDelivery(ctx context.Context, delivery domain.ReadyDeliv
 		// 别的 Worker 或取消接口正占着这把锁：先查一次 PG，如果任务不存在或已经结束就直接确认消费、零次写 Redis；
 		// 还在进行中才写回延迟池（Lua 脚本里会再检查取消标记，防止取消后的迟写污染延迟池）
 		// （见 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
-		task, getErr := w.tasks.GetTask(ctx, delivery.TaskID)
+		task, getErr := w.tasks.GetTask(preCtx, delivery.TaskID)
 		if getErr != nil && !errors.Is(getErr, domain.ErrTaskNotFound) {
 			return fmt.Errorf("load contended task: %w", getErr)
 		}
@@ -250,7 +255,7 @@ func (w *Worker) ProcessDelivery(ctx context.Context, delivery domain.ReadyDeliv
 			ackDelivery(delivery)
 			return nil
 		}
-		if deferErr := w.delayed.DeferContendedTask(ctx, delivery.TaskID, w.cfg.LockFallbackDelay); deferErr != nil {
+		if deferErr := w.delayed.DeferContendedTask(preCtx, delivery.TaskID, w.cfg.LockFallbackDelay); deferErr != nil {
 			return fmt.Errorf("defer contended task: %w", deferErr)
 		}
 		w.log.Debug("execution lock held by another owner; deferred wake-up and acknowledged delivery", zap.String("task_id", delivery.TaskID.String()))
@@ -258,7 +263,7 @@ func (w *Worker) ProcessDelivery(ctx context.Context, delivery domain.ReadyDeliv
 		return nil
 	}
 
-	if err := w.runLockedDelivery(ctx, delivery.TaskID, token); err != nil {
+	if err := w.runLockedDelivery(ctx, preCtx, delivery.TaskID, token); err != nil {
 		return err
 	}
 	ackDelivery(delivery)
@@ -266,13 +271,21 @@ func (w *Worker) ProcessDelivery(ctx context.Context, delivery domain.ReadyDeliv
 }
 
 // runLockedDelivery 在已持有 Execution Lock 的前提下执行 Step B ~ Step E 全流程：
+// 续期前共享 preCtx 截止时间（< 15s），续期成功后切换为 postDeadline（epTimeout + 0.75 * LockGrace < deliveryLockTTL）；
 // 利用 Go 返回前必先执行 defer 的特性，确保正常结束时先释放锁再回到外层确认 Kafka 消费；
 // 若业务已完成但收尾放锁偶发报错，只记 Warn 交由短锁 TTL 自然过期，不阻断外层 Ack，避免卡死 Kafka 分区提交水位
 // （见 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
-func (w *Worker) runLockedDelivery(ctx context.Context, taskID uuid.UUID, token string) error {
+func (w *Worker) runLockedDelivery(parentCtx, preCtx context.Context, taskID uuid.UUID, token string) error {
+	activeLockDeadline, _ := preCtx.Deadline()
 	defer func() {
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockReleaseTimeout)
-		defer cancel()
+		// 收尾放锁同时受当前锁截止时间与 lockReleaseTimeout 双重封顶：
+		// 既不越过锁租期，也不会在长超时端点遭遇 SIGTERM 排空时因 Redis 卡死拖尾。
+		releaseDeadline := activeLockDeadline
+		if capDeadline := time.Now().Add(lockReleaseTimeout); capDeadline.Before(releaseDeadline) {
+			releaseDeadline = capDeadline
+		}
+		releaseCtx, cancelRelease := context.WithDeadline(context.WithoutCancel(parentCtx), releaseDeadline)
+		defer cancelRelease()
 		if relErr := w.locker.ReleaseExecutionLock(releaseCtx, taskID, token); relErr != nil {
 			w.log.Warn(
 				"release execution lock failed; lock will expire by TTL",
@@ -283,7 +296,7 @@ func (w *Worker) runLockedDelivery(ctx context.Context, taskID uuid.UUID, token 
 	}()
 
 	// Step B：加载 Task 与 Endpoint 并执行前置守卫检查。
-	task, err := w.tasks.GetTask(ctx, taskID)
+	task, err := w.tasks.GetTask(preCtx, taskID)
 	if errors.Is(err, domain.ErrTaskNotFound) {
 		w.log.Warn("task not found in postgres; acknowledging delivery", zap.String("task_id", taskID.String()))
 		return nil
@@ -295,7 +308,7 @@ func (w *Worker) runLockedDelivery(ctx context.Context, taskID uuid.UUID, token 
 	loadedReplay := task.ReplayCount
 	loadedAttempt := task.Attempt
 
-	ep, err := w.endpoints.GetEndpoint(ctx, task.EndpointID)
+	ep, err := w.endpoints.GetEndpoint(preCtx, task.EndpointID)
 	if errors.Is(err, domain.ErrEndpointNotFound) {
 		w.log.Warn(
 			"endpoint not found for task; acknowledging delivery",
@@ -319,7 +332,7 @@ func (w *Worker) runLockedDelivery(ctx context.Context, taskID uuid.UUID, token 
 	if decision.EarlyArrival {
 		// 任务还没到执行时间：先覆盖写回延迟池并清掉旧租约，返回后由外层依次释放 Execution Lock 并确认 Kafka 消费。
 		// 同时把剩余等待时长传给 Redis，让脚本按 Redis 自己的时钟至少延后这么久，避免两台机器时间不一致时任务刚放回去又立刻被捞出来。
-		if schedErr := w.delayed.ScheduleDelayed(ctx, task.ID, task.NextRunAt, task.NextRunAt.Sub(now)); schedErr != nil {
+		if schedErr := w.delayed.ScheduleDelayed(preCtx, task.ID, task.NextRunAt, task.NextRunAt.Sub(now)); schedErr != nil {
 			return fmt.Errorf("requeue early-arrival task: %w", schedErr)
 		}
 		w.log.Debug(
@@ -330,20 +343,34 @@ func (w *Worker) runLockedDelivery(ctx context.Context, taskID uuid.UUID, token 
 		return nil
 	}
 	if decision.DeadLetterCode != "" {
-		if _, err := w.tasks.SavePreDeliveryDeadLetter(ctx, task.ID, loadedReplay, loadedAttempt, decision.DeadLetterCode, now); err != nil {
+		if _, err := w.tasks.SavePreDeliveryDeadLetter(preCtx, task.ID, loadedReplay, loadedAttempt, decision.DeadLetterCode, now); err != nil {
 			return fmt.Errorf("save pre-delivery dead letter: %w", err)
 		}
 		return nil
 	}
 
 	// Step C（锁续期）：在发起出站 HTTP 请求前，按 Endpoint 实际超时与保护余量核对归属后续期执行锁。
-	deliveryLockTTL := time.Duration(ep.TimeoutMs)*time.Millisecond + w.cfg.LockGrace
-	extended, err := w.locker.ExtendExecutionLock(ctx, taskID, token, deliveryLockTTL)
+	// 在续期前锁定 postCtx 截止时间（epTimeout + 0.75 * LockGrace），确保 60s 慢端点不被提前截断，
+	// 同时使“续期 -> 出站投递 -> 落库 -> 放锁”整段总耗时严格小于 deliveryLockTTL；
+	// 续期调用本身按 min(preDeadline, postDeadline) 封顶，避免短 LockGrace 下卡住整段初始锁时间。
+	epTimeout := time.Duration(ep.TimeoutMs) * time.Millisecond
+	deliveryLockTTL := epTimeout + w.cfg.LockGrace
+	postCtx, cancelPost := context.WithTimeout(parentCtx, epTimeout+domain.ExecutionLockBudget(w.cfg.LockGrace))
+	defer cancelPost()
+	postDeadline, _ := postCtx.Deadline()
+
+	extendCtx, cancelExtend := context.WithDeadline(preCtx, postDeadline)
+	extended, err := w.locker.ExtendExecutionLock(extendCtx, taskID, token, deliveryLockTTL)
+	cancelExtend()
 	if err != nil {
 		return fmt.Errorf("extend execution lock: %w", err)
 	}
 	if !extended {
 		return fmt.Errorf("execution lock lost before delivery for task %s", taskID)
+	}
+	activeLockDeadline = postDeadline
+	if err := postCtx.Err(); err != nil {
+		return fmt.Errorf("execution lock budget exhausted before delivery: %w", err)
 	}
 
 	// Step D：原样发送 BYTEA 载荷并自动附带 X-Ferry-* 与 HMAC-SHA256 签名头。
@@ -352,19 +379,19 @@ func (w *Worker) runLockedDelivery(ctx context.Context, taskID uuid.UUID, token 
 		EndpointURL:   ep.TargetURL,
 		SigningSecret: ep.SigningSecret,
 		AttemptNo:     loadedAttempt + 1,
-		Timeout:       time.Duration(ep.TimeoutMs) * time.Millisecond,
+		Timeout:       epTimeout,
 		Headers:       task.Headers,
 		RawPayload:    task.Payload,
 		SentAt:        w.now(),
 	}
-	result := w.sender.Send(ctx, req)
+	result := w.sender.Send(postCtx, req)
 
 	// Step E：领域分级演进状态并在单事务内追加 task_attempts + 复合乐观锁 CAS 更新 tasks。
 	transition, err := task.RecordOutcome(result, w.now())
 	if err != nil {
 		return fmt.Errorf("record delivery outcome: %w", err)
 	}
-	applied, err := w.tasks.SaveDeliveryOutcome(ctx, loadedReplay, loadedAttempt, task, transition.Attempt)
+	applied, err := w.tasks.SaveDeliveryOutcome(postCtx, loadedReplay, loadedAttempt, task, transition.Attempt)
 	if err != nil {
 		return fmt.Errorf("save delivery outcome: %w", err)
 	}

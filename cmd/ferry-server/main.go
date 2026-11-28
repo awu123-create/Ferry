@@ -86,7 +86,7 @@ func run(migrateOnly bool) error {
 		return nil
 	}
 
-	producer, err := kafka.NewReadyProducer(cfg.KafkaBrokers, cfg.KafkaReadyTopic)
+	producer, err := kafka.NewReadyProducer(cfg.KafkaBrokers, cfg.KafkaReadyTopic, cfg.KafkaDeliveryTimeout)
 	if err != nil {
 		return err
 	}
