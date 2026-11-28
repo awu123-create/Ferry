@@ -16,7 +16,6 @@ import (
 
 const (
 	taskEnvelopeOverheadBytes = 64 << 10
-	cancelCleanupTimeout      = 5 * time.Second
 	cancelMarkerTTL           = 10 * time.Minute
 )
 
@@ -261,8 +260,14 @@ func (h *Handler) createTask(ctx context.Context, input createTaskInput) (domain
 
 // cancelTask 先抢占 Execution Lock，在 PostgreSQL 中原子取消非终态 Task 后顺带清理延迟池成员
 // （详见 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
+// 整条持锁链路（抢锁、PG 取消、延迟池清理、放锁）共享同一严格小于 CancelLockTTL 的截止时间，
+// 防止多步独立超时叠加越过锁租期；PG 取消提交后即使客户端断开，收尾仍可在剩余锁内截止时间完成。
 func (h *Handler) cancelTask(ctx context.Context, taskID uuid.UUID) (domain.Task, error) {
-	token, acquired, err := h.locker.AcquireExecutionLock(ctx, taskID, h.cfg.CancelLockTTL)
+	lockCtx, cancelLock := context.WithTimeout(ctx, domain.ExecutionLockBudget(h.cfg.CancelLockTTL))
+	defer cancelLock()
+	lockDeadline, _ := lockCtx.Deadline()
+
+	token, acquired, err := h.locker.AcquireExecutionLock(lockCtx, taskID, h.cfg.CancelLockTTL)
 	if err != nil {
 		return domain.Task{}, err
 	}
@@ -270,8 +275,8 @@ func (h *Handler) cancelTask(ctx context.Context, taskID uuid.UUID) (domain.Task
 		return domain.Task{}, domain.ErrTaskExecutionInFlight
 	}
 	defer func() {
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cancelCleanupTimeout)
-		defer cancel()
+		releaseCtx, cancelRelease := context.WithDeadline(context.WithoutCancel(ctx), lockDeadline)
+		defer cancelRelease()
 		if relErr := h.locker.ReleaseExecutionLock(releaseCtx, taskID, token); relErr != nil {
 			h.log.Warn(
 				"release execution lock after cancel failed",
@@ -282,12 +287,12 @@ func (h *Handler) cancelTask(ctx context.Context, taskID uuid.UUID) (domain.Task
 	}()
 
 	now := h.now()
-	task, err := h.tasks.CancelTask(ctx, taskID, now)
+	task, err := h.tasks.CancelTask(lockCtx, taskID, now)
 	if err != nil {
 		return domain.Task{}, err
 	}
 
-	cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), cancelCleanupTimeout)
+	cleanupCtx, cancelCleanup := context.WithDeadline(context.WithoutCancel(ctx), lockDeadline)
 	defer cancelCleanup()
 	if rmErr := h.delayed.CancelDelayed(cleanupCtx, taskID, cancelMarkerTTL); rmErr != nil {
 		h.log.Warn(

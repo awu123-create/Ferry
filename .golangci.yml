@@ -35,7 +35,7 @@ linters:
       http-method: true
       http-status-code: true
     testpackage:
-      skip-regexp: '^export_test\.go$'
+      skip-regexp: '(^|/)export_test\.go$'
     forbidigo:
       analyze-types: true
       forbid:

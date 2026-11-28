@@ -40,6 +40,63 @@ func TestLoadServerConfig_Defaults(t *testing.T) {
 	if cfg.SchedulerErrorBackoffCap != 5*time.Second {
 		t.Fatalf("expected SchedulerErrorBackoffCap = 5s, got %v", cfg.SchedulerErrorBackoffCap)
 	}
+	if cfg.KafkaDeliveryTimeout != 10*time.Second {
+		t.Fatalf("expected KafkaDeliveryTimeout = 10s, got %v", cfg.KafkaDeliveryTimeout)
+	}
+}
+
+func TestLoadServerConfig_KafkaDeliveryTimeoutOverridesAndValidation(t *testing.T) {
+	t.Run("valid_override_above_batch_timeout", func(t *testing.T) {
+		t.Setenv("FERRY_OUTBOX_BATCH_TIMEOUT", "10s")
+		t.Setenv("FERRY_KAFKA_DELIVERY_TIMEOUT", "15s")
+
+		cfg, err := config.LoadServerConfig()
+		if err != nil {
+			t.Fatalf("LoadServerConfig returned unexpected error: %v", err)
+		}
+		if cfg.KafkaDeliveryTimeout != 15*time.Second {
+			t.Fatalf("expected KafkaDeliveryTimeout = 15s, got %v", cfg.KafkaDeliveryTimeout)
+		}
+	})
+
+	t.Run("valid_equal_to_batch_timeout", func(t *testing.T) {
+		t.Setenv("FERRY_OUTBOX_BATCH_TIMEOUT", "8s")
+		t.Setenv("FERRY_KAFKA_DELIVERY_TIMEOUT", "8s")
+
+		cfg, err := config.LoadServerConfig()
+		if err != nil {
+			t.Fatalf("LoadServerConfig returned unexpected error: %v", err)
+		}
+		if cfg.KafkaDeliveryTimeout != 8*time.Second {
+			t.Fatalf("expected KafkaDeliveryTimeout = 8s, got %v", cfg.KafkaDeliveryTimeout)
+		}
+	})
+
+	invalidCases := []struct {
+		name         string
+		batchTimeout string
+		delivery     string
+	}{
+		{name: "zero_delivery_timeout", delivery: "0s"},
+		{name: "negative_delivery_timeout", delivery: "-2s"},
+		{name: "invalid_delivery_timeout", delivery: "oops"},
+		{name: "shorter_than_default_batch_timeout", delivery: "4s"},
+		{name: "default_shorter_than_raised_batch_timeout", batchTimeout: "12s"},
+		{name: "explicit_shorter_than_batch_timeout", batchTimeout: "10s", delivery: "9s"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.batchTimeout != "" {
+				t.Setenv("FERRY_OUTBOX_BATCH_TIMEOUT", tc.batchTimeout)
+			}
+			if tc.delivery != "" {
+				t.Setenv("FERRY_KAFKA_DELIVERY_TIMEOUT", tc.delivery)
+			}
+			if _, err := config.LoadServerConfig(); err == nil {
+				t.Fatalf("expected validation error for batch=%q delivery=%q", tc.batchTimeout, tc.delivery)
+			}
+		})
+	}
 }
 
 func TestLoadServerConfig_DelayedOverridesAndValidationErrors(t *testing.T) {

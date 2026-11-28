@@ -140,7 +140,7 @@ func newFlowHarness(t *testing.T) *flowHarness {
 	topic := fmt.Sprintf("ferry.it.ready.%s", uuid.NewString()[:8])
 	groupID := fmt.Sprintf("ferry-it-worker-%s", uuid.NewString()[:8])
 
-	producer, err := kafka.NewReadyProducer(brokers, topic)
+	producer, err := kafka.NewReadyProducer(brokers, topic, 10*time.Second)
 	if err != nil {
 		t.Fatalf("NewReadyProducer failed: %v", err)
 	}

@@ -77,7 +77,7 @@ func TestReadyStream_OutOfOrderAckContiguousWatermarkAndRestart(t *testing.T) {
 	topic := fmt.Sprintf("ferry.test.ready.%s", uuid.NewString()[:8])
 	groupID := fmt.Sprintf("ferry-test-group-%s", uuid.NewString()[:8])
 
-	producer, err := kafka.NewReadyProducer(brokers, topic)
+	producer, err := kafka.NewReadyProducer(brokers, topic, 10*time.Second)
 	if err != nil {
 		t.Fatalf("NewReadyProducer failed: %v", err)
 	}

@@ -14,6 +14,7 @@ import (
 const (
 	defaultMaxPayloadBytes = 1 << 20
 	defaultCancelLockTTL   = 10 * time.Second
+	defaultRequestTimeout  = 5 * time.Second
 	readinessTimeout       = 2 * time.Second
 )
 
@@ -106,15 +107,26 @@ func (h *Handler) registerRoutes() {
 	h.mux.HandleFunc("GET /healthz", h.handleHealthz)
 	h.mux.HandleFunc("GET /readyz", h.handleReadyz)
 
-	h.mux.HandleFunc("POST /v1/endpoints", h.handleCreateEndpoint)
-	h.mux.HandleFunc("GET /v1/endpoints", h.handleListEndpoints)
-	h.mux.HandleFunc("GET /v1/endpoints/{id}", h.handleGetEndpoint)
-	h.mux.HandleFunc("PATCH /v1/endpoints/{id}", h.handleUpdateEndpoint)
+	v1 := http.NewServeMux()
+	v1.HandleFunc("POST /v1/endpoints", h.handleCreateEndpoint)
+	v1.HandleFunc("GET /v1/endpoints", h.handleListEndpoints)
+	v1.HandleFunc("GET /v1/endpoints/{id}", h.handleGetEndpoint)
+	v1.HandleFunc("PATCH /v1/endpoints/{id}", h.handleUpdateEndpoint)
 
-	h.mux.HandleFunc("POST /v1/tasks", h.handleCreateTask)
-	h.mux.HandleFunc("GET /v1/tasks/{id}", h.handleGetTask)
-	h.mux.HandleFunc("GET /v1/tasks/{id}/attempts", h.handleListTaskAttempts)
-	h.mux.HandleFunc("POST /v1/tasks/{id}/cancel", h.handleCancelTask)
+	v1.HandleFunc("POST /v1/tasks", h.handleCreateTask)
+	v1.HandleFunc("GET /v1/tasks/{id}", h.handleGetTask)
+	v1.HandleFunc("GET /v1/tasks/{id}/attempts", h.handleListTaskAttempts)
+	v1.HandleFunc("POST /v1/tasks/{id}/cancel", h.handleCancelTask)
+
+	h.mux.Handle("/v1/", withRequestTimeout(v1, defaultRequestTimeout))
+}
+
+func withRequestTimeout(next http.Handler, timeout time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
 
 func (h *Handler) handleHealthz(w http.ResponseWriter, _ *http.Request) {

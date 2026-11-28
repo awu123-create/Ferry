@@ -48,6 +48,7 @@
            v
 +---------------------------------------------------------------------------------+
 |                         ferry-server (API + Control)                            |
+|                         (/v1/* 统一 5s 请求超时；依赖超时返回 504)               |
 |                                                                                 |
 |  1. 校验 Endpoint 启用状态、合法 JSON 与 deliver_at <= now+30d，保真计算 sha256  |
 |  2. PG 单事务原子写入 (deadline_at 默认 max(next_run_at, now) + 24h):            |
@@ -83,12 +84,13 @@
 +---------------------------------------------+----------------+--------------+ |
 |                          ferry-worker (Kafka Consumer)                       | |
 |                                                                              | |
-|  Step A: SET ferry:lock:task:<id> <token> NX PX 抢执行锁                      | |
+|  Step A: SET ferry:lock:task:<id> <token> NX PX 抢执行锁（续期前共享 <15s）   | |
 |          (争用时先查 PG 终态，未终态经 Lua 校验取消标记后写保底唤醒点再 Ack)    | |
 |  Step B: 查 PG tasks + 3s 短缓存 Endpoint；早到拦截(预约/退避严格 now<next,   | |
 |          立即保留 1s 容差) -> 覆写延迟池并清租约 -> 单 defer 放锁再 Ack；      | |
 |          若已终态放锁确认；若禁用或超 deadline_at -> 乐观锁 CAS 转 DLQ         | |
-|  Step C: Lua [admit_endpoint.lua] (AdmitOrDefer, Redis TIME):                | |
+|  Step C: 按 timeout_ms + LockGrace 续期（续期后共享 epTimeout + 0.75*Grace）  | |
+|          + Lua [admit_endpoint.lua] (AdmitOrDefer, Redis TIME):               | |
 |          1) 熔断检查 (含 HALF_OPEN 探测超时) -> 2) QPS 虚拟排号 next_free_ms  | |
 |          3) ZSet 并发槽位 -> 未通过则按 1/QPS 排号顺延 (超 deadline 直转 DLQ) | |
 |  Step D: 原样发送 BYTEA 载荷 + X-Ferry-Task-ID + HMAC-SHA256 签名头           | |
@@ -150,7 +152,7 @@
 | Worker 标记投递成功 (`SUCCEEDED`) | `PENDING`、`RETRYING` | 单事务内追加 `task_attempts`（含当前 `replay_count`）并执行 `WHERE id = $1 AND replay_count = $2 AND attempt = $3 AND status IN ('PENDING','RETRYING')`；极端锁超时与取消重叠时跳过状态覆盖但保留真实发生的审计行 |
 | Worker 标记失败重试 (`RETRYING`) | `PENDING`、`RETRYING` | 单事务追加 `task_attempts`、递增 `attempt`、写入退避后的 `next_run_at`（带复合乐观锁条件）；事务提交后再将 `task_id` 写入 `ferry:delayed`（极端断连由 Reconciler 兜底） |
 | Worker 标记死信 (`DEAD_LETTER`) | `PENDING`、`RETRYING` | 不可重试 4xx（写 `task_attempts`）、超过 `max_attempts`、下次退避或当前已超 `deadline_at`、或 `Endpoint` 禁用（未发 HTTP 时不写 `task_attempts`）时通过复合乐观锁 CAS 落入，记录 `completed_at` |
-| 手动取消 (`CANCELLED`) | `PENDING`、`RETRYING`（且抢占到 `Execution Lock`） | 自身先执行 `SET NX` 抢占 `Execution Lock`（抢不到说明正在执行，立即返回 `409 Conflict`）；持锁期间在单事务内执行 `WHERE id = $1 AND status IN ('PENDING','RETRYING')` 置 `CANCELLED` 并 `DELETE FROM outbox WHERE task_id = $1`（与在途 Outbox Relay 行锁串行），提交后由原子 Lua 写入固定 `10m` TTL 的取消标记 `ferry:delayed:cancelled:<id>` 并清理 `ferry:delayed` 与 `ferry:delayed:lease`，最后释放锁 |
+| 手动取消 (`CANCELLED`) | `PENDING`、`RETRYING`（且抢占到 `Execution Lock`） | 自身先执行 `SET NX` 抢占 `Execution Lock`（抢不到说明正在执行，立即返回 `409 Conflict`）；整条持锁链路（抢锁、PG 取消事务、写入固定 `10m` TTL 取消标记 `ferry:delayed:cancelled:<id>` 与清理 `ferry:delayed`/`ferry:delayed:lease`、释放锁）共享同一 `<= min(5s, 0.75 * CancelLockTTL)` 截止时间，PG 单事务内执行 `WHERE id = $1 AND status IN ('PENDING','RETRYING')` 置 `CANCELLED` 并 `DELETE FROM outbox WHERE task_id = $1`（与在途 Outbox Relay 行锁串行），提交后即便客户端断连仍可在剩余锁内截止时间完成延迟池清理与放锁 |
 | 死信重放 (`DEAD_LETTER -> PENDING`) | `DEAD_LETTER` | 使用 `FOR UPDATE SKIP LOCKED` 加锁更新 `status='PENDING', attempt=0, replay_count=replay_count+1, next_run_at=now(), deadline_at=now()+default_ttl`, 并同事务写 `outbox` |
 
 ---
@@ -286,8 +288,8 @@ CREATE TRIGGER outbox_notify_trg
 | **ORM 数据访问** | **`gorm.io/gorm` + `gorm.io/driver/postgres` + `gorm.io/datatypes`** | 全量接管业务 CRUD 与事务（底层复用 `pgx/v5`）；开启 `SkipDefaultTransaction: true` 与 `PrepareStmt: true` |
 | **数据库迁移** | **`pressly/goose/v3`**（`embed.FS` + CLI） | 唯一 DDL 迁移入口（管建表、部分索引、约束与 `outbox` 触发器）；**严禁使用 GORM `AutoMigrate`** |
 | **主键生成** | **`google/uuid`**（`uuid.NewV7()`） | 按时间戳递增有序，防止高并发 `UUIDv4` 随机写引发 PG B-Tree 索引页分裂 |
-| **HTTP 路由与投递** | **标准库 `net/http`**（Go 1.22+ 增强 `ServeMux` + 定制 `http.Transport`） | 零 Web 框架承载 REST API；定制连接池（`MaxIdleConns: 1000`、`MaxIdleConnsPerHost: 64`）与 `io.LimitReader` 防大响应体 OOM |
-| **Kafka 客户端** | **`twmb/franz-go`**（含 `pkg/kadm`） | 纯 Go 零 CGO，默认开启幂等生产者，支持 `CooperativeSticky` 重平衡与分区级 `PauseFetchPartitions` 背压 |
+| **HTTP 路由与投递** | **标准库 `net/http`**（Go 1.22+ 增强 `ServeMux` + 定制 `http.Transport`） | 零 Web 框架承载 REST API，`/v1/*` 统一 `5s` 请求超时且依赖超时返回 `504 GATEWAY_TIMEOUT`（区别于未知错误 `500 INTERNAL_ERROR`）；出站定制连接池（`MaxIdleConns: 1000`、`MaxIdleConnsPerHost: 64`）与 `io.LimitReader` 防大响应体 OOM |
+| **Kafka 客户端** | **`twmb/franz-go`**（含 `pkg/kadm`） | 纯 Go 零 CGO，默认开启幂等生产者并通过 `kgo.RecordDeliveryTimeout`（`FERRY_KAFKA_DELIVERY_TIMEOUT`，默认 `10s`，启动期校验 `>= FERRY_OUTBOX_BATCH_TIMEOUT`）限制生产缓冲过期上限；支持 `CooperativeSticky` 重平衡与分区级 `PauseFetchPartitions` 背压 |
 | **Redis 客户端** | **`redis/go-redis/v9`** | 驱动 `ferry:delayed` ZSet、`ferry:delayed:lease` Hash、`ferry:delayed:cancelled:<id>` 取消标记、短锁与 `redis.NewScript`（自动 `EVALSHA` / `NOSCRIPT` 重载） |
 | **结构化日志** | **`go.uber.org/zap`** | JSON 格式输出；启用 `zapcore.NewSamplerWithOptions` 防下游雪崩刷爆磁盘 I/O，并实现 GORM `logger.Interface` 接管慢 SQL 阈值告警与 `task_id` 透传 |
 | **配置、组装与指标** | **纯环境变量结构体 + `main.go` 显式组装 + `prometheus/client_golang`** | 12-Factor 强类型环境变量解析（零 `viper`/`fx`），优雅停机逆序显式可控，独立暴露 `/metrics` |

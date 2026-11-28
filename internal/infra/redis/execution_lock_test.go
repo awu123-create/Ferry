@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/awu123-create/ferry/internal/infra/redis"
 )
@@ -127,5 +128,71 @@ func TestExecutionLock_ExpiryAllowsTakeoverAndRejectsStaleOwner(t *testing.T) {
 	}
 	if _, ok, err := client.AcquireExecutionLock(ctx, taskID, time.Second); err != nil || ok {
 		t.Fatalf("stale token deleted takeover owner lock; acquired=%v err=%v", ok, err)
+	}
+}
+
+type setCommandCaptureHook struct {
+	lastPX int64
+	found  bool
+}
+
+func (h *setCommandCaptureHook) DialHook(next goredis.DialHook) goredis.DialHook {
+	return next
+}
+
+func (h *setCommandCaptureHook) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		args := cmd.Args()
+		if len(args) >= 5 && strings.EqualFold(cmd.Name(), "set") {
+			for i := 0; i < len(args)-1; i++ {
+				if opt, ok := args[i].(string); ok && strings.EqualFold(opt, "px") {
+					if px, ok := args[i+1].(int64); ok {
+						h.lastPX = px
+						h.found = true
+					}
+				}
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *setCommandCaptureHook) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return next
+}
+
+func TestExecutionLock_AcquireCeilsSubAndFractionalMillisecondTTL(t *testing.T) {
+	client := openTestRedis(t)
+	hook := &setCommandCaptureHook{}
+	client.Raw().AddHook(hook)
+	ctx := context.Background()
+
+	cases := []struct {
+		name   string
+		ttl    time.Duration
+		wantPX int64
+	}{
+		{name: "sub_millisecond_500us_ceils_to_1ms", ttl: 500 * time.Microsecond, wantPX: 1},
+		{name: "fractional_1500us_ceils_to_2ms", ttl: 1500 * time.Microsecond, wantPX: 2},
+		{name: "fractional_2000_5ms_ceils_to_2001ms", ttl: 2*time.Second + 500*time.Microsecond, wantPX: 2001},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hook.lastPX = 0
+			hook.found = false
+
+			taskID := uuid.New()
+			token, acquired, err := client.AcquireExecutionLock(ctx, taskID, tc.ttl)
+			if err != nil || !acquired || token == "" {
+				t.Fatalf("AcquireExecutionLock(%v) failed: token=%q acquired=%v err=%v", tc.ttl, token, acquired, err)
+			}
+			t.Cleanup(func() {
+				_ = client.ReleaseExecutionLock(context.Background(), taskID, token)
+			})
+			if !hook.found || hook.lastPX != tc.wantPX {
+				t.Fatalf("expected Redis SET PX %d for ttl=%v, got found=%v px=%d", tc.wantPX, tc.ttl, hook.found, hook.lastPX)
+			}
+		})
 	}
 }

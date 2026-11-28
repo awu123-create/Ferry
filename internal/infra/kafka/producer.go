@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -18,8 +19,8 @@ type ReadyProducer struct {
 	topic  string
 }
 
-// NewReadyProducer 构造启用 AllISRAcks 的幂等 Kafka 生产者。
-func NewReadyProducer(brokers []string, topic string) (*ReadyProducer, error) {
+// NewReadyProducer 构造启用 AllISRAcks 与记录级投递超时上限的幂等 Kafka 生产者。
+func NewReadyProducer(brokers []string, topic string, deliveryTimeout time.Duration) (*ReadyProducer, error) {
 	if len(brokers) == 0 {
 		return nil, fmt.Errorf("kafka producer requires at least one broker")
 	}
@@ -27,11 +28,15 @@ func NewReadyProducer(brokers []string, topic string) (*ReadyProducer, error) {
 	if trimmedTopic == "" {
 		return nil, fmt.Errorf("kafka producer requires a topic name")
 	}
+	if deliveryTimeout <= 0 {
+		return nil, fmt.Errorf("kafka delivery timeout must be > 0")
+	}
 
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.RecordPartitioner(kgo.StickyKeyPartitioner(nil)),
+		kgo.RecordDeliveryTimeout(deliveryTimeout),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create kafka producer: %w", err)

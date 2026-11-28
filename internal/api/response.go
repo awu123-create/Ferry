@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"net/http"
@@ -23,10 +24,12 @@ const (
 	errCodeIdempotencyConflict   = "IDEMPOTENCY_CONFLICT"
 	errCodeTaskNotCancellable    = "TASK_NOT_CANCELLABLE"
 	errCodeTaskExecutionInFlight = "TASK_EXECUTION_IN_FLIGHT"
+	errCodeGatewayTimeout        = "GATEWAY_TIMEOUT"
 	errCodeInternal              = "INTERNAL_ERROR"
 
-	errMsgNotReady = "dependency readiness check failed"
-	errMsgInternal = "internal server error"
+	errMsgNotReady       = "dependency readiness check failed"
+	errMsgGatewayTimeout = "request timed out"
+	errMsgInternal       = "internal server error"
 )
 
 type errorEnvelope struct {
@@ -74,6 +77,9 @@ func (h *Handler) writeDomainError(w http.ResponseWriter, err error) {
 		h.writeSentinelError(w, http.StatusConflict, errCodeTaskNotCancellable, domain.ErrTaskNotCancellable, err)
 	case errors.Is(err, domain.ErrTaskExecutionInFlight):
 		h.writeSentinelError(w, http.StatusConflict, errCodeTaskExecutionInFlight, domain.ErrTaskExecutionInFlight, err)
+	case errors.Is(err, context.DeadlineExceeded):
+		h.log.Error("api request timed out", zap.Error(err))
+		writeErrorJSON(w, http.StatusGatewayTimeout, errCodeGatewayTimeout, errMsgGatewayTimeout)
 	default:
 		h.log.Error("unhandled api error", zap.Error(err))
 		writeErrorJSON(w, http.StatusInternalServerError, errCodeInternal, errMsgInternal)
