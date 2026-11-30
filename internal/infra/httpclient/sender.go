@@ -92,7 +92,11 @@ func (s *Sender) Send(ctx context.Context, req domain.DeliveryRequest) domain.De
 
 	// 响应片段仅作审计记录：一旦拿到下游 HTTP 状态码，即以状态码判定成败，
 	// 读取响应体出错不覆盖下游已返回的 2xx 成功或其他显式状态码分类。
+	// receivedAt 锚定响应头到达时刻作为 Retry-After 目标时间的基准，
+	// finishedAt 扣减读响应体耗时，避免慢响应体把重试提示提前消化掉。
+	receivedAt := time.Now().UTC()
 	snippet, _ := readBoundedSnippet(resp.Body, s.maxSnippetBytes)
+	finishedAt := time.Now().UTC()
 
 	kind, errMsg := classifyHTTPStatus(resp.StatusCode)
 	return domain.DeliveryResult{
@@ -101,6 +105,7 @@ func (s *Sender) Send(ctx context.Context, req domain.DeliveryRequest) domain.De
 		ErrorKind:       kind,
 		ErrorMessage:    errMsg,
 		ResponseSnippet: snippet,
+		RetryAfter:      parseRetryAfter(resp.StatusCode, resp.Header, receivedAt, finishedAt),
 	}
 }
 
@@ -162,9 +167,70 @@ func classifyHTTPStatus(status int) (domain.AttemptErrorKind, string) {
 		return domain.AttemptErrorHTTP429, http.StatusText(status)
 	case status >= http.StatusBadRequest && status < http.StatusInternalServerError:
 		return domain.AttemptErrorHTTP4xx, fmt.Sprintf("HTTP %d", status)
-	default:
+	case status >= http.StatusInternalServerError && status <= 599:
 		return domain.AttemptErrorHTTP5xx, fmt.Sprintf("HTTP %d", status)
+	default:
+		// 小于 200 或大于等于 600 属于非标准状态码，直接判为不可预期的下游异常。
+		return domain.AttemptErrorHTTPUnexpected, fmt.Sprintf("HTTP %d (unexpected status)", status)
 	}
+}
+
+// parseRetryAfter 仅对 429/503 解析单值 Retry-After 头，返回扣除读响应体耗时后的剩余等待时长。
+// 多值头视为冲突忽略；整数秒形式限定为合法 int64 范围内的 1*DIGIT 正整数
+// （超出 int64 上限按非法头忽略并回退指数退避），在 int64 范围内先与 3600 秒比较封顶
+// 再换算 time.Duration 防止乘法溢出；日期形式支持三种标准 HTTP 日期格式。
+// 不读取未验证的响应 Date 头，一律以响应头到达时刻封顶目标时间，防止旧缓存 Date 头误导退避计算。
+func parseRetryAfter(status int, header http.Header, receivedAt, finishedAt time.Time) time.Duration {
+	if status != http.StatusTooManyRequests && status != http.StatusServiceUnavailable {
+		return 0
+	}
+	vals := header.Values("Retry-After")
+	if len(vals) != 1 {
+		return 0
+	}
+	raw := strings.TrimSpace(vals[0])
+	if raw == "" {
+		return 0
+	}
+
+	var target time.Time
+	if isASCIIDigits(raw) {
+		sec, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || sec <= 0 {
+			return 0
+		}
+		// 先与封顶秒数做整数比较再换算，防止超大 int64 直接乘 time.Second 溢出为负数。
+		maxSec := int64(domain.MaxRetryAfter / time.Second)
+		if sec > maxSec {
+			sec = maxSec
+		}
+		target = receivedAt.Add(time.Duration(sec * int64(time.Second)))
+	} else {
+		retryAt, err := http.ParseTime(raw)
+		if err != nil {
+			return 0
+		}
+		target = retryAt.UTC()
+		if capped := receivedAt.Add(domain.MaxRetryAfter); target.After(capped) {
+			target = capped
+		}
+	}
+
+	remaining := target.Sub(finishedAt)
+	if remaining <= 0 {
+		return 0
+	}
+	return remaining
+}
+
+// isASCIIDigits 判断非空字符串是否全部由 ASCII 数字 0-9 组成（RFC 9110 的 1*DIGIT）。
+func isASCIIDigits(raw string) bool {
+	for i := range len(raw) {
+		if raw[i] < '0' || raw[i] > '9' {
+			return false
+		}
+	}
+	return raw != ""
 }
 
 func truncateText(s string, maxBytes int) string {

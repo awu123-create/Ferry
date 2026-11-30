@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/awu123-create/ferry/internal/api"
+	"github.com/awu123-create/ferry/internal/config"
 	"github.com/awu123-create/ferry/internal/domain"
 )
 
@@ -516,5 +517,50 @@ func TestHandler_DecodeJSONBodyRejectsTrailingAndDuplicateKeys(t *testing.T) {
 				t.Fatalf("expected INVALID_JSON, got %+v", env)
 			}
 		})
+	}
+}
+
+func TestHandler_DefaultTaskParamsFallback(t *testing.T) {
+	ctx := t.Context()
+	fixedNow := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	epStore := &fakeEndpointStore{items: make(map[uuid.UUID]domain.Endpoint)}
+	taskStore := newFakeTaskStore()
+
+	ep, err := domain.NewEndpoint(domain.NewEndpointParams{
+		Name:      "orders",
+		TargetURL: "http://localhost:8081/webhook",
+	}, fixedNow)
+	if err != nil {
+		t.Fatalf("NewEndpoint failed: %v", err)
+	}
+	epStore.items[ep.ID] = ep
+
+	// 零值 HandlerConfig 触发缺省回退：max_attempts = 6、默认窗口 = 2h。
+	h, err := api.NewHandler(zap.NewNop(), epStore, taskStore, newFakeLocker(), &fakeDelayedCanceller{}, nil, api.HandlerConfig{
+		Clock: func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("NewHandler failed: %v", err)
+	}
+
+	body := []byte(`{"endpoint_id":"` + ep.ID.String() + `","payload":{"k":1}}`)
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/tasks", bytes.NewReader(body))
+	req.Header.Set("Idempotency-Key", "default-params-1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var created taskResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode task response: %v", err)
+	}
+	if created.MaxAttempts != config.DefaultMaxAttempts {
+		t.Fatalf("expected default max_attempts=%d, got %d", config.DefaultMaxAttempts, created.MaxAttempts)
+	}
+	wantDeadline := fixedNow.Add(config.DefaultTaskWindow)
+	if !created.DeadlineAt.Equal(wantDeadline) {
+		t.Fatalf("expected default deadline %v (now + 2h), got %v", wantDeadline, created.DeadlineAt)
 	}
 }

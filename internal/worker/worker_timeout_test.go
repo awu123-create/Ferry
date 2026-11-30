@@ -322,3 +322,50 @@ func TestWorker_PostExtendSharedBudgetPreservesEndpointTimeoutAndCapsSlowSave(t 
 		}
 	})
 }
+
+func TestWorker_RetryingScheduleSharesPostExtendDeadline(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	ep, task := mustNewTaskFixture(t, true)
+	task.MaxAttempts = 6
+	task.CreatedAt = now
+	task.NextRunAt = now
+	task.DeadlineAt = now.Add(time.Hour)
+
+	stream := newFakeReadyStream()
+	tasks := newFakeTaskStore()
+	tasks.tasks[task.ID] = task
+	endpoints := &fakeEndpointReader{endpoints: map[uuid.UUID]domain.Endpoint{ep.ID: ep}}
+	locker := newFakeLocker()
+	delayed := &fakeDelayedScheduler{}
+
+	var sendDeadline time.Time
+	var sendHasDeadline bool
+	sender := &fakeSender{
+		sendFn: func(ctx context.Context, _ domain.DeliveryRequest) domain.DeliveryResult {
+			sendDeadline, sendHasDeadline = ctx.Deadline()
+			return domain.DeliveryResult{HTTPStatus: 500, DurationMs: 10, ErrorKind: domain.AttemptErrorHTTP5xx, ErrorMessage: "HTTP 500"}
+		},
+	}
+
+	w, err := worker.NewWorker(zap.NewNop(), stream, tasks, endpoints, locker, delayed, sender, worker.Config{
+		Clock:   func() time.Time { return now },
+		Backoff: domain.BackoffPolicy{Base: 5 * time.Second, Multiplier: 5, Cap: 30 * time.Minute},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker failed: %v", err)
+	}
+
+	if err := w.ProcessDelivery(context.Background(), stream.newDelivery(task.ID)); err != nil {
+		t.Fatalf("ProcessDelivery failed: %v", err)
+	}
+
+	// RETRYING 路径下 ScheduleDelayed 必须与 Send、SaveDeliveryOutcome 共享同一个 postCtx 锁超时预算。
+	if !sendHasDeadline || !tasks.saveOutcomeHasDeadline || !delayed.scheduleHasDeadline {
+		t.Fatalf("expected deadlines on send, save and schedule: send=%v save=%v sched=%v",
+			sendHasDeadline, tasks.saveOutcomeHasDeadline, delayed.scheduleHasDeadline)
+	}
+	if !sendDeadline.Equal(tasks.saveOutcomeDeadline) || !sendDeadline.Equal(delayed.scheduleDeadline) {
+		t.Fatalf("expected shared post-extend deadline: send=%v save=%v sched=%v",
+			sendDeadline, tasks.saveOutcomeDeadline, delayed.scheduleDeadline)
+	}
+}

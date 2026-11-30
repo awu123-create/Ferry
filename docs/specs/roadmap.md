@@ -70,7 +70,7 @@ Ferry/
 
 ## 三、Milestone 2：任意延迟调度、指数退避重试、PG 游标对账自愈与死信批量重放
 
-- **独立可交付目标**：打通时间调度与灾难自愈闭环——开放任意未来 `deliver_at` 定时任务、默认 `6` 次小时级指数退避（`5s -> 25s -> ~2m -> ~10m -> ~52m` ±20% 抖动，支持环境变量覆盖加速测试）与 `Retry-After` 解析、Forwarder 30s `Schedule Lease` 与比对分数条件 `ZREM`、Redis 内存全清空后的 `60s` PG Reconciler 游标流式回灌延迟池恢复，以及单条/按条件分批死信重放。
+- **独立可交付目标**：打通时间调度与灾难自愈闭环——开放任意未来 `deliver_at` 定时任务、默认 `6` 次指数退避重试（标称间隔 `5s -> 25s -> 2m05s -> 10m25s -> 30m`，合计约 43 分钟，随机零头按 `FERRY_BACKOFF_JITTER_RATIO` 比例与 `FERRY_BACKOFF_JITTER_CAP` 绝对值双封顶，支持环境变量覆盖加速测试）与 `Retry-After` 解析（单值头封顶 `3600s` 后加正向零头）、Forwarder 30s `Schedule Lease` 与比对分数条件 `ZREM`、Redis 内存全清空后的 `60s` PG Reconciler 游标流式回灌延迟池恢复，以及单条/按条件分批死信重放。
 - **规划模块与增量迁移**：
   - `migrations/` 增量迁移：补充 M2 扫描所需的 `tasks_reconcile_idx`、`tasks_dlq_idx` 部分索引及 `replay_count` 相关列/索引（如有在 M1 延后落地的字段）；
   - `internal/infra/redis` + `internal/scheduler`：`claim_delayed.lua`（30s 租约）与比对分数条件删除 `ack_delayed.lua`、Outbox 延迟通道（`deliver_at > now()` 写延迟池，遇 Redis 故障独立退避）、抢锁争用 `ZADD NX` 保底顺延；

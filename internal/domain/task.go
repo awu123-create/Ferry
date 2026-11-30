@@ -7,6 +7,7 @@ import (
 	"encoding/json/jsontext"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -69,6 +70,8 @@ const (
 	DeadLetterReasonUnexpectedRedirect = "UNEXPECTED_REDIRECT"
 	// DeadLetterReasonMaxAttemptsExhausted 记录因耗尽最大尝试次数而转入死信的原因码。
 	DeadLetterReasonMaxAttemptsExhausted = "MAX_ATTEMPTS_EXHAUSTED"
+	// DeadLetterReasonUnexpectedHTTPStatus 记录因下游返回非标准状态码而转入死信的原因码。
+	DeadLetterReasonUnexpectedHTTPStatus = "UNEXPECTED_HTTP_STATUS"
 )
 
 // Task 是表示单次可靠 HTTP POST 投递单元与生命周期的聚合根。
@@ -269,20 +272,25 @@ func (t Task) isEarlyArrival(now time.Time) bool {
 	return now.Add(EarlyArrivalClockSkewTolerance).Before(t.NextRunAt)
 }
 
-// RecordOutcome 对出站 DeliveryResult 进行分级，演进 Task 状态并生成只追加 DeliveryAttempt 记录。
+// RecordOutcome 对出站 DeliveryResult 进行分级，演进 Task 状态并生成只追加 DeliveryAttempt 记录，
+// 再按 backoff 策略计算 RETRYING 档位的 NextRunAt。
 //
 // 契约要求（见 docs/adr/0005-state-machine-dlq-replay-and-observability-boundary.md、docs/adr/0007-tactical-ddd-and-deep-module-seams.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）：
-//   - 要求 t.Status.IsActive()（否则返回 ErrValidation）。
+//   - 要求 t.Status.IsActive()（否则返回 ErrValidation）且 backoff.Validate() 通过。
 //   - 递增 Attempt（attemptNo = t.Attempt + 1）并构造包含 TaskID、ReplayCount、AttemptNo 等字段的 DeliveryAttempt。
-//   - HTTP 2xx：迁移至 SUCCEEDED，设置 CompletedAt = &now，CircuitSuccess = true。
-//   - 不可重试 4xx（除 408 和 429 之外的 4xx）：直接迁移至 DEAD_LETTER，LastError = DeadLetterReasonNonRetryable4xx
-//     （注意：不得设置 CircuitRetryable = true）。
-//   - 可重试故障（408、429、5xx、网络/超时错误）：设置 CircuitRetryable = true；在 Milestone 1 中
-//     当 Attempt >= MaxAttempts 时直接迁移至 DEAD_LETTER，设置 DeadLetterReasonMaxAttemptsExhausted
-//     与 CompletedAt = &now（Milestone 2 会扩展为指数退避 + Retry-After -> RETRYING）。
-func (t *Task) RecordOutcome(result DeliveryResult, now time.Time) (OutcomeTransition, error) {
+//   - HTTP 2xx：迁移至 SUCCEEDED；即使请求在 DeadlineAt 前发出、返回时已越过 DeadlineAt，仍按实际结果记 SUCCEEDED。
+//   - 3xx 重定向、不可重试 4xx 与非标准状态码（HTTP_UNEXPECTED）：直接迁移至 DEAD_LETTER，不触发熔断可重试计数。
+//   - 可重试故障（超时、网络、408、429、5xx）：设置 CircuitRetryable = true 并按以下优先级结算：
+//     1. Attempt >= MaxAttempts：记 MAX_ATTEMPTS_EXHAUSTED（优先于 Deadline 检查）；
+//     2. 当前已越过 DeadlineAt：记 TTL_EXPIRED；
+//     3. 算出的 NextRunAt 达到或超过 DeadlineAt：硬截断记 TTL_EXPIRED，不向前压缩时间挤重试；
+//     其余迁移至 RETRYING 并写入退避后的 NextRunAt。
+func (t *Task) RecordOutcome(result DeliveryResult, backoff BackoffPolicy, now time.Time) (OutcomeTransition, error) {
 	if !t.Status.IsActive() {
 		return OutcomeTransition{}, NewValidationError("status", "task must be in an active state (PENDING or RETRYING) to record outcome")
+	}
+	if err := backoff.Validate(); err != nil {
+		return OutcomeTransition{}, err
 	}
 
 	ts := now.UTC()
@@ -318,24 +326,39 @@ func (t *Task) RecordOutcome(result DeliveryResult, now time.Time) (OutcomeTrans
 		transition.NextStatus = TaskStatusDeadLetter
 		transition.LastError = DeadLetterReasonNonRetryable4xx
 		transition.CompletedAt = &ts
+	case AttemptErrorHTTPUnexpected:
+		transition.NextStatus = TaskStatusDeadLetter
+		transition.LastError = DeadLetterReasonUnexpectedHTTPStatus
+		transition.CompletedAt = &ts
 	default:
 		transition.CircuitRetryable = true
 		switch {
-		case !ts.Before(t.DeadlineAt):
-			transition.NextStatus = TaskStatusDeadLetter
-			transition.LastError = DeadLetterReasonDeadlineExceeded
-			transition.CompletedAt = &ts
 		case t.Attempt >= t.MaxAttempts:
 			transition.NextStatus = TaskStatusDeadLetter
 			transition.LastError = DeadLetterReasonMaxAttemptsExhausted
 			transition.CompletedAt = &ts
+		case !ts.Before(t.DeadlineAt):
+			transition.NextStatus = TaskStatusDeadLetter
+			transition.LastError = DeadLetterReasonDeadlineExceeded
+			transition.CompletedAt = &ts
 		default:
-			transition.NextStatus = TaskStatusRetrying
-			transition.LastError = result.ErrorMessage
+			delay := computeRetryDelay(result, t.Attempt, backoff, rand.Float64())
+			nextRunAt := ts.Add(delay)
+			if !nextRunAt.Before(t.DeadlineAt) {
+				// 算出的重试点已达到或超过 Deadline：硬截断直接进死信，不覆盖 NextRunAt 也不向前压缩时间挤重试。
+				transition.NextStatus = TaskStatusDeadLetter
+				transition.LastError = DeadLetterReasonDeadlineExceeded
+				transition.CompletedAt = &ts
+			} else {
+				transition.NextStatus = TaskStatusRetrying
+				transition.NextRunAt = nextRunAt
+				transition.LastError = result.ErrorMessage
+			}
 		}
 	}
 
 	t.Status = transition.NextStatus
+	t.NextRunAt = transition.NextRunAt
 	t.LastError = transition.LastError
 	t.UpdatedAt = ts
 	t.CompletedAt = transition.CompletedAt

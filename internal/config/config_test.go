@@ -25,11 +25,11 @@ func TestLoadServerConfig_Defaults(t *testing.T) {
 	if cfg.HTTPAddr != ":8080" || cfg.MetricsAddr != ":2112" {
 		t.Fatalf("unexpected default addrs: http=%q metrics=%q", cfg.HTTPAddr, cfg.MetricsAddr)
 	}
-	if cfg.DefaultMaxAttempts != 1 {
-		t.Fatalf("expected Milestone 1 default max attempts = 1, got %d", cfg.DefaultMaxAttempts)
+	if cfg.DefaultMaxAttempts != 6 {
+		t.Fatalf("expected default max attempts = 6, got %d", cfg.DefaultMaxAttempts)
 	}
-	if cfg.DefaultTaskWindow != 24*time.Hour {
-		t.Fatalf("expected default task window = 24h, got %v", cfg.DefaultTaskWindow)
+	if cfg.DefaultTaskWindow != 2*time.Hour {
+		t.Fatalf("expected default task window = 2h, got %v", cfg.DefaultTaskWindow)
 	}
 	if cfg.OutboxBatchSize != 100 || cfg.OutboxPollInterval != 500*time.Millisecond || cfg.OutboxBatchTimeout != 5*time.Second {
 		t.Fatalf("unexpected outbox defaults: %+v", cfg)
@@ -400,4 +400,84 @@ func parseEnvExampleKeys(t *testing.T, path string) map[string]struct{} {
 		t.Fatalf("scan %s: %v", path, err)
 	}
 	return keys
+}
+
+func TestLoadWorkerConfig_BackoffDefaultsOverridesAndValidation(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		cfg, err := config.LoadWorkerConfig()
+		if err != nil {
+			t.Fatalf("LoadWorkerConfig returned unexpected error: %v", err)
+		}
+		if cfg.BackoffBase != 5*time.Second {
+			t.Fatalf("expected default BackoffBase=5s, got %v", cfg.BackoffBase)
+		}
+		if cfg.BackoffMultiplier != 5 {
+			t.Fatalf("expected default BackoffMultiplier=5, got %v", cfg.BackoffMultiplier)
+		}
+		if cfg.BackoffCap != 30*time.Minute {
+			t.Fatalf("expected default BackoffCap=30m, got %v", cfg.BackoffCap)
+		}
+		if cfg.BackoffJitterRatio != 0.1 {
+			t.Fatalf("expected default BackoffJitterRatio=0.1, got %v", cfg.BackoffJitterRatio)
+		}
+		if cfg.BackoffJitterCap != 30*time.Second {
+			t.Fatalf("expected default BackoffJitterCap=30s, got %v", cfg.BackoffJitterCap)
+		}
+	})
+
+	t.Run("valid_overrides", func(t *testing.T) {
+		t.Setenv("FERRY_BACKOFF_BASE", "500ms")
+		t.Setenv("FERRY_BACKOFF_MULTIPLIER", "2")
+		t.Setenv("FERRY_BACKOFF_CAP", "10m")
+		t.Setenv("FERRY_BACKOFF_JITTER_RATIO", "0.25")
+		t.Setenv("FERRY_BACKOFF_JITTER_CAP", "1s")
+
+		cfg, err := config.LoadWorkerConfig()
+		if err != nil {
+			t.Fatalf("LoadWorkerConfig with overrides returned unexpected error: %v", err)
+		}
+		if cfg.BackoffBase != 500*time.Millisecond || cfg.BackoffMultiplier != 2 ||
+			cfg.BackoffCap != 10*time.Minute || cfg.BackoffJitterRatio != 0.25 || cfg.BackoffJitterCap != time.Second {
+			t.Fatalf("unexpected backoff overrides: %+v", cfg)
+		}
+	})
+
+	invalidCases := []struct {
+		name string
+		env  string
+		val  string
+	}{
+		{name: "base_zero", env: "FERRY_BACKOFF_BASE", val: "0s"},
+		{name: "base_negative", env: "FERRY_BACKOFF_BASE", val: "-5s"},
+		{name: "cap_zero", env: "FERRY_BACKOFF_CAP", val: "0s"},
+		{name: "multiplier_zero", env: "FERRY_BACKOFF_MULTIPLIER", val: "0"},
+		{name: "multiplier_negative", env: "FERRY_BACKOFF_MULTIPLIER", val: "-2"},
+		{name: "multiplier_nan", env: "FERRY_BACKOFF_MULTIPLIER", val: "NaN"},
+		{name: "multiplier_inf", env: "FERRY_BACKOFF_MULTIPLIER", val: "Inf"},
+		{name: "multiplier_not_a_number", env: "FERRY_BACKOFF_MULTIPLIER", val: "oops"},
+		{name: "jitter_ratio_negative", env: "FERRY_BACKOFF_JITTER_RATIO", val: "-0.1"},
+		{name: "jitter_ratio_nan", env: "FERRY_BACKOFF_JITTER_RATIO", val: "NaN"},
+		{name: "jitter_ratio_inf", env: "FERRY_BACKOFF_JITTER_RATIO", val: "Inf"},
+		{name: "jitter_cap_negative", env: "FERRY_BACKOFF_JITTER_CAP", val: "-1s"},
+		{name: "base_not_a_duration", env: "FERRY_BACKOFF_BASE", val: "soon"},
+		{name: "cap_not_a_duration", env: "FERRY_BACKOFF_CAP", val: "later"},
+		{name: "jitter_cap_not_a_duration", env: "FERRY_BACKOFF_JITTER_CAP", val: "soon"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(tc.env, tc.val)
+			if _, err := config.LoadWorkerConfig(); err == nil {
+				t.Fatalf("expected validation error for %s=%q", tc.env, tc.val)
+			}
+		})
+	}
+
+	// 环境变量层不再拦截退避的领域区间（如 multiplier 上限）；真正的区间校验由
+	// domain.BackoffPolicy.Validate 在 worker.NewWorker 构造时统一拦截。
+	t.Run("domain_range_no_longer_rejected_at_env_layer", func(t *testing.T) {
+		t.Setenv("FERRY_BACKOFF_MULTIPLIER", "20")
+		if _, err := config.LoadWorkerConfig(); err != nil {
+			t.Fatalf("expected env layer to accept out-of-domain-range multiplier, got %v", err)
+		}
+	})
 }

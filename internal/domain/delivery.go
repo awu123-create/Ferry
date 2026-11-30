@@ -18,6 +18,8 @@ const (
 	AttemptErrorHTTP4xx AttemptErrorKind = "HTTP_4XX"
 	AttemptErrorHTTP429 AttemptErrorKind = "HTTP_429"
 	AttemptErrorHTTP5xx AttemptErrorKind = "HTTP_5XX"
+	// AttemptErrorHTTPUnexpected 记录下游返回小于 200 或大于等于 600 的非标准状态码。
+	AttemptErrorHTTPUnexpected AttemptErrorKind = "HTTP_UNEXPECTED"
 )
 
 // ParseAttemptErrorKind 校验并将原始持久化字符串解析为已知的 AttemptErrorKind。
@@ -29,7 +31,8 @@ func ParseAttemptErrorKind(raw string) (AttemptErrorKind, error) {
 		AttemptErrorHTTP3xx,
 		AttemptErrorHTTP4xx,
 		AttemptErrorHTTP429,
-		AttemptErrorHTTP5xx:
+		AttemptErrorHTTP5xx,
+		AttemptErrorHTTPUnexpected:
 		return kind, nil
 	default:
 		return "", fmt.Errorf("unknown attempt error kind %q", raw)
@@ -69,6 +72,9 @@ type DeliveryResult struct {
 	ErrorKind       AttemptErrorKind
 	ErrorMessage    string
 	ResponseSnippet string
+	// RetryAfter 仅在 429/503 响应携带合法单值 Retry-After 头时携带扣减读响应体耗时后的剩余等待时长；
+	// 0 表示无头、状态码不符、格式非法或已过期，此时退回标准指数退避。仅在进程内传递，不落库也不进 REST DTO。
+	RetryAfter time.Duration
 }
 
 // ReadyDelivery 表示从就绪流拉取到的单条待投递任务句柄；处理完毕后调用 Ack 推进确认水位。

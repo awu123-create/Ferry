@@ -51,7 +51,7 @@
 |                         (/v1/* 统一 5s 请求超时；依赖超时返回 504)               |
 |                                                                                 |
 |  1. 校验 Endpoint 启用状态、合法 JSON 与 deliver_at <= now+30d，保真计算 sha256  |
-|  2. PG 单事务原子写入 (deadline_at 默认 max(next_run_at, now) + 24h):            |
+|  2. PG 单事务原子写入 (deadline_at 默认 max(next_run_at, now) + 2h):             |
 |     - tasks (UNIQUE(endpoint_id, idempotency_key), payload=BYTEA, status=PENDING)|
 |     - outbox (task_id, deliver_at)                                              |
 |     - COMMIT 后触发 pg_notify('ferry_outbox', '')                                |
@@ -93,10 +93,14 @@
 |          + Lua [admit_endpoint.lua] (AdmitOrDefer, Redis TIME):               | |
 |          1) 熔断检查 (含 HALF_OPEN 探测超时) -> 2) QPS 虚拟排号 next_free_ms  | |
 |          3) ZSet 并发槽位 -> 未通过则按 1/QPS 排号顺延 (超 deadline 直转 DLQ) | |
-|  Step D: 原样发送 BYTEA 载荷 + X-Ferry-Task-ID + HMAC-SHA256 签名头           | |
+|  Step D: 原样发送 BYTEA 载荷 + X-Ferry-Task-ID + HMAC-SHA256 签名头；          | |
+|          429/503 单值 Retry-After 封顶 3600s 正向抖动，<200 或 >=600 非标准     | |
+|          状态码记 HTTP_UNEXPECTED 直转 DLQ(UNEXPECTED_HTTP_STATUS)             | |
 |  Step E: PG 单事务写 task_attempts(含 replay_count) + (replay_count, attempt) | |
-|          乐观版本 CAS 流转；提交后调 CompleteDelivery 归还槽位/更新熔断与冷却 | |
-|          内层单 defer 校验 token 放锁(瞬时报错记 Warn 靠 TTL)，外层再确认位移  | |
+|          乐观版本 CAS 流转；RETRYING 持锁复用同一 postCtx 截止时间写延迟池，   | |
+|          剩余等待按事务提交完成后的时钟计算(写失败记 Warn 交由对账补回)；       | |
+|          提交后调 CompleteDelivery 归还槽位/更新熔断与冷却；内层单 defer 校验   | |
+|          token 放锁(瞬时报错记 Warn 靠 TTL)，外层再确认位移                     | |
 +------------------------------------------------------------------------------+ |
      |                                                                           |
      v                                                                           |
@@ -111,7 +115,8 @@
 ### 3.3 有界回退与防空转证明（同时约束“环路频率”与“总存活时长”）
 
 1. **环路频率有界（杜绝大积压空转风暴）**：当某下游限流（如 `20 QPS`）或触发熔断 `OPEN` 且瞬间涌入上万条任务时，`admit_endpoint.lua` 不采用固定 `1s` 盲目重试，而是维护每个 `Endpoint` 的虚拟空闲游标 `next_free_ms`，按 `1 / rate_limit_qps`（如每单 `+50ms`）将积压任务依次排号分摊至未来时间轴。每条受限任务仅在轮到自身配额槽位时被唤醒一次，彻底消除高频回灌对 Forwarder、共享 Kafka Topic 与 PG 读库的无效消耗。
-2. **总存活时长有界（`deadline_at` 硬截断）**：创建任务入站 `deliver_at` 限制在 `now + 30d` 闭区间内，每条任务在创建或重放时均记录 `deadline_at`（默认 **`max(next_run_at, now) + 24h`**，支持环境变量覆盖）。无论在 Step B 唤醒校验、流控虚拟排号越界还是退避重试计算阶段，一旦越过 `deadline_at`，Worker 立即将其通过乐观版本 CAS 写为终态 `DEAD_LETTER`（`last_error = 'TTL_EXPIRED'`）并停止入池，从数学上保证调度环路绝对收敛。
+2. **总存活时长有界（`deadline_at` 硬截断）**：创建任务入站 `deliver_at` 限制在 `now + 30d` 闭区间内，每条任务在创建或重放时均记录 `deadline_at`（默认 **`max(next_run_at, now) + 2h`**，支持环境变量覆盖）。无论在 Step B 唤醒校验、流控虚拟排号越界还是退避重试计算阶段，一旦越过 `deadline_at`，Worker 立即将其通过乐观版本 CAS 写为终态 `DEAD_LETTER`（`last_error = 'TTL_EXPIRED'`）并停止入池，从数学上保证调度环路绝对收敛。
+3. **重试间隔有界且可抖动（指数退避 + 双封顶零头）**：可重试故障按默认策略推进 `next_run_at`，默认最多 6 次尝试（首次投递 + 5 次 `Retry`），5 次 `Retry` 标称间隔为 `5s -> 25s -> 2m05s -> 10m25s -> 30m`（合计约 43 分钟，`Base/Multiplier/Cap` 环境变量可配，`Cap` 默认 `30m`、上限 `24h`）；随机零头按比例与绝对上限双封顶（`FERRY_BACKOFF_JITTER_RATIO` 默认 `0.1`、`FERRY_BACKOFF_JITTER_CAP` 默认 `30s`）。`429/503` 携带的单值 `Retry-After` 提示先封顶至 `3600s` 再向上叠加 `[0, min(hint * ratio, jitter_cap))` 正向零头且不做二次削平；标准指数退避先按 `Cap` 封顶标称值再叠加 `[-maxJitter, +maxJitter)` 双向均衡零头，防止同批失败任务在同一时刻扎堆重试，也避免大量触顶任务被削平到同一毫秒碰撞。
 
 ---
 
@@ -132,9 +137,10 @@
      |  重置 deadline_at)    |                        [ CANCELLED ] (终态)
      |         +-------------+-------------+               ^
      |         |             |             |               |
-     |      (2xx)      (408/429/5xx/   (非408/429的4xx,    |
-     |         |        网络超时且       attempt耗尽,      |
-     |         |        未超上限/截止)   超deadline_at,     |
+     |      (2xx)      (408/429/5xx/   (非408/429的4xx或  |
+     |         |        网络超时且       非标准状态码,      |
+     |         |        未超上限/截止)   attempt耗尽,超    |
+     |         |                         deadline_at)       |
      |         v             |         或Endpoint禁用)     |
      |   [ SUCCEEDED ]       v             |               |
      |      (终态)      [ RETRYING ] ------+---------------+ (POST /cancel 主动
@@ -150,8 +156,8 @@
 | 目标操作 / 事件 | 允许的前置状态 | 状态机乐观版本与互斥守卫行为 |
 | :--- | :--- | :--- |
 | Worker 标记投递成功 (`SUCCEEDED`) | `PENDING`、`RETRYING` | 单事务内追加 `task_attempts`（含当前 `replay_count`）并执行 `WHERE id = $1 AND replay_count = $2 AND attempt = $3 AND status IN ('PENDING','RETRYING')`；极端锁超时与取消重叠时跳过状态覆盖但保留真实发生的审计行 |
-| Worker 标记失败重试 (`RETRYING`) | `PENDING`、`RETRYING` | 单事务追加 `task_attempts`、递增 `attempt`、写入退避后的 `next_run_at`（带复合乐观锁条件）；事务提交后再将 `task_id` 写入 `ferry:delayed`（极端断连由 Reconciler 兜底） |
-| Worker 标记死信 (`DEAD_LETTER`) | `PENDING`、`RETRYING` | 不可重试 4xx（写 `task_attempts`）、超过 `max_attempts`、下次退避或当前已超 `deadline_at`、或 `Endpoint` 禁用（未发 HTTP 时不写 `task_attempts`）时通过复合乐观锁 CAS 落入，记录 `completed_at` |
+| Worker 标记失败重试 (`RETRYING`) | `PENDING`、`RETRYING` | 单事务追加 `task_attempts`、递增 `attempt`、写入退避后的 `next_run_at`（带复合乐观锁条件）；事务提交后仍在锁内复用同一个 `postCtx` 截止时间按提交完成后的剩余等待将 `task_id` 写入 `ferry:delayed`（写失败记 `Warn` 后放锁 Ack，极端断连由 Reconciler 兜底） |
+| Worker 标记死信 (`DEAD_LETTER`) | `PENDING`、`RETRYING` | 不可重试 4xx 或非标准状态码（`UNEXPECTED_HTTP_STATUS`，写 `task_attempts`）、超过 `max_attempts`（优先于 `Deadline` 检查）、算出的下次退避或当前已超 `deadline_at`、或 `Endpoint` 禁用（未发 HTTP 时不写 `task_attempts`）时通过复合乐观锁 CAS 落入，记录 `completed_at` |
 | 手动取消 (`CANCELLED`) | `PENDING`、`RETRYING`（且抢占到 `Execution Lock`） | 自身先执行 `SET NX` 抢占 `Execution Lock`（抢不到说明正在执行，立即返回 `409 Conflict`）；整条持锁链路（抢锁、PG 取消事务、写入固定 `10m` TTL 取消标记 `ferry:delayed:cancelled:<id>` 与清理 `ferry:delayed`/`ferry:delayed:lease`、释放锁）共享同一 `<= min(5s, 0.75 * CancelLockTTL)` 截止时间，PG 单事务内执行 `WHERE id = $1 AND status IN ('PENDING','RETRYING')` 置 `CANCELLED` 并 `DELETE FROM outbox WHERE task_id = $1`（与在途 Outbox Relay 行锁串行），提交后即便客户端断连仍可在剩余锁内截止时间完成延迟池清理与放锁 |
 | 死信重放 (`DEAD_LETTER -> PENDING`) | `DEAD_LETTER` | 使用 `FOR UPDATE SKIP LOCKED` 加锁更新 `status='PENDING', attempt=0, replay_count=replay_count+1, next_run_at=now(), deadline_at=now()+default_ttl`, 并同事务写 `outbox` |
 
@@ -190,7 +196,7 @@ CREATE TABLE tasks (
     attempt         INT NOT NULL DEFAULT 0,
     max_attempts    INT NOT NULL DEFAULT 6 CHECK (max_attempts BETWEEN 1 AND 20),
     next_run_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-    deadline_at     TIMESTAMPTZ NOT NULL, -- 应用层默认按 max(next_run_at, now) + 默认有效窗口(24h，环境变量可配)赋值
+    deadline_at     TIMESTAMPTZ NOT NULL, -- 应用层默认按 max(next_run_at, now) + 默认有效窗口(2h，环境变量可配)赋值
     last_error      TEXT NOT NULL DEFAULT '',
     replay_count    INT NOT NULL DEFAULT 0,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -331,7 +337,7 @@ Ferry/
 ├── .pre-commit-config.yaml    # 本地提交钩子配置
 ├── cmd/                       # 入口组装根（ferry-server / ferry-worker / chaos-receiver 已实现，ferry-bench 留待 M3）
 ├── internal/
-│   ├── domain/                # 纯 Go 领域核（endpoint / task / delivery / errors）
+│   ├── domain/                # 纯 Go 领域核（endpoint / task / delivery / backoff / errors）
 │   ├── api/                   # 控制面 REST API、错误脱敏与抢锁取消（含延迟池清理）
 │   ├── scheduler/             # 双通道 OutboxRelay（LISTEN/NOTIFY + 定时兜底）与 DelayedForwarder（30s 租约转发）
 │   ├── worker/                # Step A~E 投递执行、争用/早到延迟池保底回写与 SIGTERM 优雅停机排空

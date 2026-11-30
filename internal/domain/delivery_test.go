@@ -8,6 +8,30 @@ import (
 	"github.com/awu123-create/ferry/internal/domain"
 )
 
+func TestParseAttemptErrorKind(t *testing.T) {
+	valid := []domain.AttemptErrorKind{
+		domain.AttemptErrorNone,
+		domain.AttemptErrorTimeout,
+		domain.AttemptErrorNetwork,
+		domain.AttemptErrorHTTP3xx,
+		domain.AttemptErrorHTTP4xx,
+		domain.AttemptErrorHTTP429,
+		domain.AttemptErrorHTTP5xx,
+		domain.AttemptErrorHTTPUnexpected,
+	}
+	for _, want := range valid {
+		t.Run(string(want), func(t *testing.T) {
+			got, err := domain.ParseAttemptErrorKind(string(want))
+			if err != nil || got != want {
+				t.Fatalf("ParseAttemptErrorKind(%q) = (%q, %v), want (%q, nil)", want, got, err, want)
+			}
+		})
+	}
+	if _, err := domain.ParseAttemptErrorKind("UNKNOWN_KIND"); err == nil {
+		t.Fatal("expected error for unknown AttemptErrorKind")
+	}
+}
+
 func TestExecutionLockBudget(t *testing.T) {
 	cases := []struct {
 		name string

@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/awu123-create/ferry/internal/domain"
 )
 
@@ -146,7 +148,7 @@ func TestTask_EvaluatePreDeliveryClockSkewToleranceAndRecordOutcome3xx(t *testin
 		DurationMs:   8,
 		ErrorKind:    domain.AttemptErrorHTTP3xx,
 		ErrorMessage: "HTTP 302 (redirect not followed)",
-	}, now)
+	}, domain.BackoffPolicy{Base: 5 * time.Second, Multiplier: 5, Cap: 30 * time.Minute}, now)
 	if err != nil {
 		t.Fatalf("RecordOutcome failed: %v", err)
 	}
@@ -189,27 +191,6 @@ func TestNewTask_ValidatesJSONPayloadStrictly(t *testing.T) {
 				t.Fatalf("expected ErrValidation for %s, got %v", tc.name, err)
 			}
 		})
-	}
-}
-
-func TestParseAttemptErrorKind_ValidAndUnknown(t *testing.T) {
-	valid := []domain.AttemptErrorKind{
-		domain.AttemptErrorNone,
-		domain.AttemptErrorTimeout,
-		domain.AttemptErrorNetwork,
-		domain.AttemptErrorHTTP3xx,
-		domain.AttemptErrorHTTP4xx,
-		domain.AttemptErrorHTTP429,
-		domain.AttemptErrorHTTP5xx,
-	}
-	for _, want := range valid {
-		got, err := domain.ParseAttemptErrorKind(string(want))
-		if err != nil || got != want {
-			t.Fatalf("ParseAttemptErrorKind(%q) = (%q, %v), want (%q, nil)", want, got, err, want)
-		}
-	}
-	if _, err := domain.ParseAttemptErrorKind("UNKNOWN_KIND"); err == nil {
-		t.Fatal("expected error for unknown AttemptErrorKind")
 	}
 }
 
@@ -397,4 +378,148 @@ func TestTask_EvaluatePreDeliveryStrictForScheduledAndRetryingTasks(t *testing.T
 			}
 		})
 	}
+}
+
+func TestTask_RecordOutcomeRetrySettlement(t *testing.T) {
+	now := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	ep, err := domain.NewEndpoint(domain.NewEndpointParams{
+		Name:      "retry-orders",
+		TargetURL: "http://localhost:8081/webhook",
+	}, now)
+	if err != nil {
+		t.Fatalf("NewEndpoint failed: %v", err)
+	}
+
+	// 零头占比为 0 的策略：RETRYING 的 NextRunAt 可精确断言为 now + 5s。
+	noJitter := domain.BackoffPolicy{Base: 5 * time.Second, Multiplier: 5, Cap: 30 * time.Minute}
+	if err := noJitter.Validate(); err != nil {
+		t.Fatalf("noJitter backoff must be valid, got %v", err)
+	}
+
+	newTask := func(t *testing.T, maxAttempts int, deadlineAt time.Time) domain.Task {
+		t.Helper()
+		task, err := domain.NewTask(domain.NewTaskParams{
+			Endpoint:       ep,
+			IdempotencyKey: "retry-" + uuid.NewString(),
+			RawPayload:     []byte(`{"k":1}`),
+			MaxAttempts:    maxAttempts,
+			DeadlineAt:     &deadlineAt,
+			DefaultWindow:  time.Hour,
+			Now:            now,
+		})
+		if err != nil {
+			t.Fatalf("NewTask failed: %v", err)
+		}
+		return task
+	}
+
+	t.Run("retrying_advances_task_next_run_at", func(t *testing.T) {
+		task := newTask(t, 6, now.Add(time.Hour))
+		tr, err := task.RecordOutcome(domain.DeliveryResult{
+			HTTPStatus:   500,
+			DurationMs:   30,
+			ErrorKind:    domain.AttemptErrorHTTP5xx,
+			ErrorMessage: "HTTP 500",
+		}, noJitter, now)
+		if err != nil {
+			t.Fatalf("RecordOutcome failed: %v", err)
+		}
+		wantNextRunAt := now.Add(5 * time.Second)
+		if tr.NextStatus != domain.TaskStatusRetrying || !tr.NextRunAt.Equal(wantNextRunAt) || tr.LastError != "HTTP 500" {
+			t.Fatalf("unexpected transition: %+v", tr)
+		}
+		if !tr.CircuitRetryable || tr.CompletedAt != nil {
+			t.Fatalf("expected CircuitRetryable without CompletedAt, got %+v", tr)
+		}
+		if task.Status != domain.TaskStatusRetrying || !task.NextRunAt.Equal(wantNextRunAt) || task.Attempt != 1 {
+			t.Fatalf("unexpected task aggregate after retrying: %+v", task)
+		}
+	})
+
+	t.Run("max_attempts_exhausted_precedes_deadline_exceeded", func(t *testing.T) {
+		// 末次可重试失败已跨过 DeadlineAt：仍按尝试配额耗尽记 MAX_ATTEMPTS_EXHAUSTED，优先于 TTL_EXPIRED。
+		task := newTask(t, 2, now.Add(time.Minute))
+		task.Status = domain.TaskStatusRetrying
+		task.Attempt = 1
+		late := now.Add(2 * time.Minute)
+		tr, err := task.RecordOutcome(domain.DeliveryResult{
+			ErrorKind:    domain.AttemptErrorTimeout,
+			ErrorMessage: "context deadline exceeded",
+		}, noJitter, late)
+		if err != nil {
+			t.Fatalf("RecordOutcome failed: %v", err)
+		}
+		if tr.NextStatus != domain.TaskStatusDeadLetter || tr.LastError != domain.DeadLetterReasonMaxAttemptsExhausted || !tr.CircuitRetryable {
+			t.Fatalf("expected MAX_ATTEMPTS_EXHAUSTED dead letter, got %+v", tr)
+		}
+		if tr.CompletedAt == nil || !tr.CompletedAt.Equal(late) {
+			t.Fatalf("expected CompletedAt = %v, got %v", late, tr.CompletedAt)
+		}
+	})
+
+	t.Run("next_run_at_reaching_deadline_hard_truncates_to_ttl_expired", func(t *testing.T) {
+		// 首次失败算出的 NextRunAt 恰好等于 DeadlineAt：立即硬截断进死信，不覆盖 NextRunAt。
+		deadline := now.Add(5 * time.Second)
+		task := newTask(t, 6, deadline)
+		originalNextRunAt := task.NextRunAt
+		tr, err := task.RecordOutcome(domain.DeliveryResult{
+			HTTPStatus:   500,
+			ErrorKind:    domain.AttemptErrorHTTP5xx,
+			ErrorMessage: "HTTP 500",
+		}, noJitter, now)
+		if err != nil {
+			t.Fatalf("RecordOutcome failed: %v", err)
+		}
+		if tr.NextStatus != domain.TaskStatusDeadLetter || tr.LastError != domain.DeadLetterReasonDeadlineExceeded || !tr.CircuitRetryable {
+			t.Fatalf("expected TTL_EXPIRED dead letter at next_run_at == deadline, got %+v", tr)
+		}
+		if !task.NextRunAt.Equal(originalNextRunAt) {
+			t.Fatalf("expected NextRunAt preserved on hard truncation, got %v", task.NextRunAt)
+		}
+	})
+
+	t.Run("late_2xx_after_deadline_still_succeeds", func(t *testing.T) {
+		// 请求在 DeadlineAt 前发出、返回时已越过 DeadlineAt：仍按实际响应结果记 SUCCEEDED。
+		task := newTask(t, 6, now.Add(time.Minute))
+		late := now.Add(2 * time.Minute)
+		tr, err := task.RecordOutcome(domain.DeliveryResult{
+			HTTPStatus: 200,
+			ErrorKind:  domain.AttemptErrorNone,
+		}, noJitter, late)
+		if err != nil {
+			t.Fatalf("RecordOutcome failed: %v", err)
+		}
+		if tr.NextStatus != domain.TaskStatusSucceeded || tr.LastError != "" || !tr.CircuitSuccess || tr.CircuitRetryable {
+			t.Fatalf("expected SUCCEEDED for late 2xx, got %+v", tr)
+		}
+		if tr.CompletedAt == nil || !tr.CompletedAt.Equal(late) {
+			t.Fatalf("expected CompletedAt = %v, got %v", late, tr.CompletedAt)
+		}
+	})
+
+	t.Run("unexpected_http_status_dead_letters_without_retryable_circuit", func(t *testing.T) {
+		task := newTask(t, 6, now.Add(time.Hour))
+		tr, err := task.RecordOutcome(domain.DeliveryResult{
+			HTTPStatus:   600,
+			ErrorKind:    domain.AttemptErrorHTTPUnexpected,
+			ErrorMessage: "HTTP 600 (unexpected status)",
+		}, noJitter, now)
+		if err != nil {
+			t.Fatalf("RecordOutcome failed: %v", err)
+		}
+		if tr.NextStatus != domain.TaskStatusDeadLetter || tr.LastError != domain.DeadLetterReasonUnexpectedHTTPStatus {
+			t.Fatalf("expected UNEXPECTED_HTTP_STATUS dead letter, got %+v", tr)
+		}
+		if tr.CircuitRetryable || tr.CompletedAt == nil {
+			t.Fatalf("expected no CircuitRetryable and CompletedAt set, got %+v", tr)
+		}
+	})
+
+	t.Run("invalid_backoff_policy_rejected", func(t *testing.T) {
+		task := newTask(t, 6, now.Add(time.Hour))
+		bad := domain.BackoffPolicy{Base: 500 * time.Millisecond, Multiplier: 0.5, Cap: time.Minute}
+		if _, err := task.RecordOutcome(domain.DeliveryResult{ErrorKind: domain.AttemptErrorNetwork}, bad, now); !errors.Is(err, domain.ErrValidation) {
+			t.Fatalf("expected ErrValidation for invalid backoff, got %v", err)
+		}
+	})
 }

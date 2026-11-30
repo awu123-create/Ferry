@@ -315,6 +315,8 @@ linters:
               desc: "foundation packages must not depend upward on worker"
             - pkg: github.com/awu123-create/ferry/internal/infra
               desc: "foundation packages must not depend upward on infra adapters"
+            - pkg: github.com/awu123-create/ferry/internal/domain
+              desc: "foundation packages define environment defaults independently; backoff range validation is owned by domain.BackoffPolicy.Validate"
             - pkg: github.com/awu123-create/ferry/cmd
               desc: "foundation packages must not import cmd assembly roots"
   exclusions:

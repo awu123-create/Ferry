@@ -568,3 +568,241 @@ func TestWorker_ProcessDeliveryReleaseLockOrderingAndFailureHandling(t *testing.
 		}
 	})
 }
+
+func TestWorker_ProcessDeliveryRetryScheduling(t *testing.T) {
+	now := time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC)
+
+	newRetryableFixture := func(t *testing.T) (domain.Endpoint, domain.Task) {
+		t.Helper()
+		ep, err := domain.NewEndpoint(domain.NewEndpointParams{
+			Name:      "retry-orders",
+			TargetURL: "http://localhost:8081/webhook",
+		}, now)
+		if err != nil {
+			t.Fatalf("NewEndpoint failed: %v", err)
+		}
+		task, err := domain.NewTask(domain.NewTaskParams{
+			Endpoint:       ep,
+			IdempotencyKey: uuid.NewString(),
+			RawPayload:     []byte(`{"k":1}`),
+			MaxAttempts:    6,
+			DefaultWindow:  time.Hour,
+			Now:            now,
+		})
+		if err != nil {
+			t.Fatalf("NewTask failed: %v", err)
+		}
+		return ep, task
+	}
+
+	// 零头占比为 0 的退避：首次失败算出的 NextRunAt 可精确断言为 now + 5s。
+	noJitterBackoff := domain.BackoffPolicy{Base: 5 * time.Second, Multiplier: 5, Cap: 30 * time.Minute}
+
+	retryableResult := domain.DeliveryResult{
+		HTTPStatus:   500,
+		DurationMs:   12,
+		ErrorKind:    domain.AttemptErrorHTTP5xx,
+		ErrorMessage: "HTTP 500",
+	}
+
+	t.Run("retrying_schedules_delayed_under_lock_then_releases_before_ack", func(t *testing.T) {
+		ep, task := newRetryableFixture(t)
+		stream := newFakeReadyStream()
+		tasks := newFakeTaskStore()
+		tasks.tasks[task.ID] = task
+		locker := newFakeLocker()
+		delayed := &fakeDelayedScheduler{checkLockHeldFn: locker.isHeld}
+		endpoints := &fakeEndpointReader{endpoints: map[uuid.UUID]domain.Endpoint{ep.ID: ep}}
+		sender := &fakeSender{
+			sendFn: func(_ context.Context, _ domain.DeliveryRequest) domain.DeliveryResult {
+				return retryableResult
+			},
+		}
+
+		// 可变时钟：模拟 PG 写事务耗时 1200ms，验证剩余等待按事务提交完成后的时钟重算。
+		current := now
+		tasks.onSaveOutcome = func(_ context.Context) error {
+			current = now.Add(1200 * time.Millisecond)
+			return nil
+		}
+
+		lockHeldAtAck := true
+		stream.onAck = func(id uuid.UUID) {
+			lockHeldAtAck = locker.isHeld(id)
+		}
+
+		w, err := worker.NewWorker(zap.NewNop(), stream, tasks, endpoints, locker, delayed, sender, worker.Config{
+			Clock:   func() time.Time { return current },
+			Backoff: noJitterBackoff,
+		})
+		if err != nil {
+			t.Fatalf("NewWorker failed: %v", err)
+		}
+		if err := w.ProcessDelivery(context.Background(), stream.newDelivery(task.ID)); err != nil {
+			t.Fatalf("ProcessDelivery failed: %v", err)
+		}
+
+		wantNextRunAt := now.Add(5 * time.Second)
+		if len(delayed.scheduled) != 1 || delayed.scheduled[0].taskID != task.ID ||
+			!delayed.scheduled[0].runAt.Equal(wantNextRunAt) || delayed.scheduled[0].minDelay != 3800*time.Millisecond {
+			t.Fatalf("expected ScheduleDelayed(%s, %v, 3.8s) with remaining wait recomputed after commit, got %+v", task.ID, wantNextRunAt, delayed.scheduled)
+		}
+		if !delayed.lockHeldOnSchedule || lockHeldAtAck || locker.isHeld(task.ID) {
+			t.Fatalf("expected lock held during ScheduleDelayed and released before Ack, heldDuring=%v heldAtAck=%v heldAfter=%v", delayed.lockHeldOnSchedule, lockHeldAtAck, locker.isHeld(task.ID))
+		}
+
+		saved := tasks.tasks[task.ID]
+		if saved.Status != domain.TaskStatusRetrying || saved.Attempt != 1 || !saved.NextRunAt.Equal(wantNextRunAt) || saved.LastError != "HTTP 500" {
+			t.Fatalf("unexpected persisted retrying task: %+v", saved)
+		}
+		if len(stream.acked) != 1 || stream.acked[0] != task.ID {
+			t.Fatalf("expected delivery acknowledged, got %+v", stream.acked)
+		}
+	})
+
+	t.Run("cas_miss_skips_delayed_scheduling", func(t *testing.T) {
+		ep, task := newRetryableFixture(t)
+		stream := newFakeReadyStream()
+		tasks := newFakeTaskStore()
+		tasks.tasks[task.ID] = task
+		// 模拟并发取消：SaveDeliveryOutcome 执行时任务已被并发迁移终态，CAS 未命中。
+		tasks.onSaveOutcome = func(_ context.Context) error {
+			tasks.mu.Lock()
+			current := tasks.tasks[task.ID]
+			current.Status = domain.TaskStatusCancelled
+			tasks.tasks[task.ID] = current
+			tasks.mu.Unlock()
+			return nil
+		}
+		locker := newFakeLocker()
+		delayed := &fakeDelayedScheduler{}
+		endpoints := &fakeEndpointReader{endpoints: map[uuid.UUID]domain.Endpoint{ep.ID: ep}}
+		sender := &fakeSender{
+			sendFn: func(_ context.Context, _ domain.DeliveryRequest) domain.DeliveryResult {
+				return retryableResult
+			},
+		}
+
+		w, err := worker.NewWorker(zap.NewNop(), stream, tasks, endpoints, locker, delayed, sender, worker.Config{
+			Clock:   func() time.Time { return now },
+			Backoff: noJitterBackoff,
+		})
+		if err != nil {
+			t.Fatalf("NewWorker failed: %v", err)
+		}
+		if err := w.ProcessDelivery(context.Background(), stream.newDelivery(task.ID)); err != nil {
+			t.Fatalf("ProcessDelivery failed: %v", err)
+		}
+		if len(delayed.scheduled) != 0 {
+			t.Fatalf("expected no ScheduleDelayed on CAS miss, got %+v", delayed.scheduled)
+		}
+		if len(stream.acked) != 1 || locker.isHeld(task.ID) {
+			t.Fatalf("expected ack and released lock on CAS miss, acked=%d held=%v", len(stream.acked), locker.isHeld(task.ID))
+		}
+		if len(tasks.attempts) != 1 {
+			t.Fatalf("expected delivery attempt audit preserved on CAS miss, got %d attempts", len(tasks.attempts))
+		}
+	})
+
+	t.Run("schedule_delayed_failure_warns_and_still_acks", func(t *testing.T) {
+		ep, task := newRetryableFixture(t)
+		core, logs := observer.New(zapcore.WarnLevel)
+		stream := newFakeReadyStream()
+		tasks := newFakeTaskStore()
+		tasks.tasks[task.ID] = task
+		locker := newFakeLocker()
+		delayed := &fakeDelayedScheduler{scheduleErr: errors.New("redis down")}
+		endpoints := &fakeEndpointReader{endpoints: map[uuid.UUID]domain.Endpoint{ep.ID: ep}}
+		sender := &fakeSender{
+			sendFn: func(_ context.Context, _ domain.DeliveryRequest) domain.DeliveryResult {
+				return retryableResult
+			},
+		}
+
+		lockHeldAtAck := true
+		stream.onAck = func(id uuid.UUID) {
+			lockHeldAtAck = locker.isHeld(id)
+		}
+
+		w, err := worker.NewWorker(zap.New(core), stream, tasks, endpoints, locker, delayed, sender, worker.Config{
+			Clock:   func() time.Time { return now },
+			Backoff: noJitterBackoff,
+		})
+		if err != nil {
+			t.Fatalf("NewWorker failed: %v", err)
+		}
+		if err := w.ProcessDelivery(context.Background(), stream.newDelivery(task.ID)); err != nil {
+			t.Fatalf("expected nil error when ScheduleDelayed fails, got %v", err)
+		}
+		if logs.FilterMessage("schedule retrying task to delayed pool failed; reconciliation will recover").Len() != 1 {
+			t.Fatalf("expected 1 Warn log for ScheduleDelayed failure, got %d entries", logs.Len())
+		}
+		if lockHeldAtAck || locker.isHeld(task.ID) || len(stream.acked) != 1 {
+			t.Fatalf("expected lock released and delivery acked, heldAtAck=%v heldAfter=%v acked=%d", lockHeldAtAck, locker.isHeld(task.ID), len(stream.acked))
+		}
+		saved := tasks.tasks[task.ID]
+		if saved.Status != domain.TaskStatusRetrying {
+			t.Fatalf("expected PG RETRYING state preserved when Redis write fails, got %s", saved.Status)
+		}
+	})
+}
+
+func TestNewWorker_BackoffDefaultAndValidation(t *testing.T) {
+	t.Run("zero_backoff_fills_default", func(t *testing.T) {
+		w, err := worker.NewWorker(zap.NewNop(), newFakeReadyStream(), newFakeTaskStore(), &fakeEndpointReader{}, newFakeLocker(), &fakeDelayedScheduler{}, &fakeSender{}, worker.Config{})
+		if err != nil {
+			t.Fatalf("NewWorker with zero backoff failed: %v", err)
+		}
+		if w == nil {
+			t.Fatal("expected worker instance")
+		}
+	})
+
+	t.Run("invalid_backoff_rejected", func(t *testing.T) {
+		bad := domain.BackoffPolicy{Base: 500 * time.Microsecond, Multiplier: 5, Cap: time.Minute}
+		if _, err := worker.NewWorker(zap.NewNop(), newFakeReadyStream(), newFakeTaskStore(), &fakeEndpointReader{}, newFakeLocker(), &fakeDelayedScheduler{}, &fakeSender{}, worker.Config{Backoff: bad}); err == nil {
+			t.Fatal("expected error for invalid backoff policy")
+		}
+	})
+}
+
+func TestWorker_ZeroConfigBackoffFallsBackToConfigDefaults(t *testing.T) {
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	ep, task := mustNewTaskFixture(t, true)
+	task.MaxAttempts = 6
+	task.CreatedAt = now
+	task.NextRunAt = now
+	task.DeadlineAt = now.Add(time.Hour)
+
+	stream := newFakeReadyStream()
+	tasks := newFakeTaskStore()
+	tasks.tasks[task.ID] = task
+	endpoints := &fakeEndpointReader{endpoints: map[uuid.UUID]domain.Endpoint{ep.ID: ep}}
+	locker := newFakeLocker()
+	delayed := &fakeDelayedScheduler{}
+	sender := &fakeSender{
+		sendFn: func(_ context.Context, _ domain.DeliveryRequest) domain.DeliveryResult {
+			return domain.DeliveryResult{HTTPStatus: 500, DurationMs: 8, ErrorKind: domain.AttemptErrorHTTP5xx, ErrorMessage: "HTTP 500"}
+		},
+	}
+
+	// Config{} 零值退避：构造时回退 config 包默认参数（5s 档位、0.1 比例零头封顶 30s），
+	// 首次失败的重试间隔应落在 [4.5s, 5.5s) 而不是零值非法或固定值。
+	w, err := worker.NewWorker(zap.NewNop(), stream, tasks, endpoints, locker, delayed, sender, worker.Config{
+		Clock: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewWorker with zero backoff failed: %v", err)
+	}
+	if err := w.ProcessDelivery(context.Background(), stream.newDelivery(task.ID)); err != nil {
+		t.Fatalf("ProcessDelivery failed: %v", err)
+	}
+
+	if len(delayed.scheduled) != 1 {
+		t.Fatalf("expected 1 ScheduleDelayed call, got %+v", delayed.scheduled)
+	}
+	gotDelay := delayed.scheduled[0].runAt.Sub(now)
+	if gotDelay < 4500*time.Millisecond || gotDelay >= 5500*time.Millisecond {
+		t.Fatalf("expected default backoff delay in [4.5s, 5.5s), got %v", gotDelay)
+	}
+}
