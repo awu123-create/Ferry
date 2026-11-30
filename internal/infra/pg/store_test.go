@@ -281,7 +281,8 @@ func TestStore_SaveDeliveryOutcomeCASAndAuditPreservation(t *testing.T) {
 	noJitter := shapedBackoff
 	noJitter.JitterRatio = 0
 	noJitter.JitterCap = 0
-	outcomeAt := time.Now().UTC()
+	// 对齐 PostgreSQL TIMESTAMPTZ 微秒精度，避免 Linux 纳秒级 time.Now() 往返落库后产生亚微秒尾差。
+	outcomeAt := time.Now().UTC().Truncate(time.Microsecond)
 	transitionRetry, err := taskRetry.RecordOutcome(domain.DeliveryResult{
 		HTTPStatus:   500,
 		DurationMs:   20,
