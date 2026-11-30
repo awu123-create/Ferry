@@ -234,12 +234,13 @@ func TestStore_SaveDeliveryOutcomeCASAndAuditPreservation(t *testing.T) {
 		t.Fatalf("CreateTaskIdempotent failed: %v", err)
 	}
 
+	shapedBackoff := domain.BackoffPolicy{Base: 5 * time.Second, Multiplier: 5, Cap: 30 * time.Minute}
 	transitionOK, err := taskOK.RecordOutcome(domain.DeliveryResult{
 		HTTPStatus:      200,
 		DurationMs:      15,
 		ErrorKind:       domain.AttemptErrorNone,
 		ResponseSnippet: "accepted",
-	}, time.Now().UTC())
+	}, shapedBackoff, time.Now().UTC())
 	if err != nil {
 		t.Fatalf("RecordOutcome failed: %v", err)
 	}
@@ -260,7 +261,60 @@ func TestStore_SaveDeliveryOutcomeCASAndAuditPreservation(t *testing.T) {
 		t.Fatalf("unexpected persisted attempts: %+v err=%v", attemptsOK, err)
 	}
 
-	// 场景 2：并发取消先将任务置为 CANCELLED，随后 Worker 结算 CAS 未命中时不得覆盖终态，但必须保留真实投递审计行。
+	// 场景 2：可重试 500 失败迁移 RETRYING，单事务原子落盘状态、attempt、退避后的 next_run_at 与 last_error 及审计行。
+	taskRetry, err := domain.NewTask(domain.NewTaskParams{
+		Endpoint:       ep,
+		IdempotencyKey: "cas-retry",
+		RawPayload:     []byte(`{"retry":1}`),
+		MaxAttempts:    6,
+		DefaultWindow:  time.Hour,
+		Now:            time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("NewTask failed: %v", err)
+	}
+	if _, err := store.CreateTaskIdempotent(ctx, taskRetry); err != nil {
+		t.Fatalf("CreateTaskIdempotent failed: %v", err)
+	}
+
+	// 零头占比为 0 的退避：next_run_at 可精确断言为 now + 5s。
+	noJitter := shapedBackoff
+	noJitter.JitterRatio = 0
+	noJitter.JitterCap = 0
+	outcomeAt := time.Now().UTC()
+	transitionRetry, err := taskRetry.RecordOutcome(domain.DeliveryResult{
+		HTTPStatus:   500,
+		DurationMs:   20,
+		ErrorKind:    domain.AttemptErrorHTTP5xx,
+		ErrorMessage: "HTTP 500",
+	}, noJitter, outcomeAt)
+	if err != nil {
+		t.Fatalf("RecordOutcome failed: %v", err)
+	}
+	appliedRetry, err := store.SaveDeliveryOutcome(ctx, 0, 0, taskRetry, transitionRetry.Attempt)
+	if err != nil || !appliedRetry {
+		t.Fatalf("expected retrying CAS applied=true err=nil, got applied=%v err=%v", appliedRetry, err)
+	}
+
+	gotRetry, err := store.GetTask(ctx, taskRetry.ID)
+	if err != nil {
+		t.Fatalf("GetTask failed: %v", err)
+	}
+	if gotRetry.Status != domain.TaskStatusRetrying || gotRetry.Attempt != 1 {
+		t.Fatalf("unexpected persisted retrying task: %+v", gotRetry)
+	}
+	if !gotRetry.NextRunAt.Equal(outcomeAt.Add(5 * time.Second)) {
+		t.Fatalf("expected next_run_at = outcome_at + 5s, got %v", gotRetry.NextRunAt)
+	}
+	if gotRetry.LastError != "HTTP 500" {
+		t.Fatalf("expected last_error preserved, got %q", gotRetry.LastError)
+	}
+	attemptsRetry, err := store.ListDeliveryAttempts(ctx, taskRetry.ID)
+	if err != nil || len(attemptsRetry) != 1 || attemptsRetry[0].ErrorKind != domain.AttemptErrorHTTP5xx {
+		t.Fatalf("unexpected persisted retrying attempts: %+v err=%v", attemptsRetry, err)
+	}
+
+	// 场景 3：并发取消先将任务置为 CANCELLED，随后 Worker 结算 CAS 未命中时不得覆盖终态，但必须保留真实投递审计行。
 	taskRace, err := domain.NewTask(domain.NewTaskParams{
 		Endpoint:       ep,
 		IdempotencyKey: "cas-race",
@@ -291,7 +345,7 @@ func TestStore_SaveDeliveryOutcomeCASAndAuditPreservation(t *testing.T) {
 		DurationMs:      30,
 		ErrorKind:       domain.AttemptErrorNone,
 		ResponseSnippet: "late-200",
-	}, time.Now().UTC())
+	}, shapedBackoff, time.Now().UTC())
 	if err != nil {
 		t.Fatalf("RecordOutcome failed: %v", err)
 	}

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -14,6 +15,25 @@ const (
 	maxDefaultMaxAttempts = 20
 	minHTTPStatusCode     = 100
 	maxHTTPStatusCode     = 599
+)
+
+// 入站与退避的默认配置常量：环境变量未设置时的缺省值唯一收口在此处，
+// domain 层只保留业务不变量边界，上层组装（api/handler、worker）直接引用本包常量。
+const (
+	// DefaultMaxAttempts 定义入站省略 max_attempts 时的默认投递尝试上限（首次投递 + 5 次 Retry）。
+	DefaultMaxAttempts = 6
+	// DefaultTaskWindow 定义入站省略 deadline_at 时的默认生命周期窗口。
+	DefaultTaskWindow = 2 * time.Hour
+	// DefaultBackoffBase 起始退避间隔；默认 5 次 Retry 标称间隔为 5s -> 25s -> 2m05s -> 10m25s -> 30m。
+	DefaultBackoffBase = 5 * time.Second
+	// DefaultBackoffMultiplier 指数放大系数。
+	DefaultBackoffMultiplier = 5.0
+	// DefaultBackoffCap 退避间隔封顶。
+	DefaultBackoffCap = 30 * time.Minute
+	// DefaultBackoffJitterRatio 随机零头占比（0 可关闭零头）。
+	DefaultBackoffJitterRatio = 0.1
+	// DefaultBackoffJitterCap 随机零头绝对上限。
+	DefaultBackoffJitterCap = 30 * time.Second
 )
 
 // ServerConfig 保存 ferry-server 的 12-Factor 环境变量配置。
@@ -59,6 +79,11 @@ type WorkerConfig struct {
 	WorkerConcurrency          int
 	ExecutionLockGrace         time.Duration
 	ExecutionLockFallbackDelay time.Duration
+	BackoffBase                time.Duration
+	BackoffMultiplier          float64
+	BackoffCap                 time.Duration
+	BackoffJitterRatio         float64
+	BackoffJitterCap           time.Duration
 	MaxResponseSnippetBytes    int
 	ShutdownDrainTimeout       time.Duration
 }
@@ -87,8 +112,8 @@ func LoadServerConfig() (ServerConfig, error) {
 		RedisDB:                  0,
 		LogLevel:                 envString("FERRY_LOG_LEVEL", "info"),
 		SlowSQLThreshold:         200 * time.Millisecond,
-		DefaultMaxAttempts:       1,
-		DefaultTaskWindow:        24 * time.Hour,
+		DefaultMaxAttempts:       DefaultMaxAttempts,
+		DefaultTaskWindow:        DefaultTaskWindow,
 		OutboxBatchSize:          100,
 		OutboxPollInterval:       500 * time.Millisecond,
 		OutboxBatchTimeout:       5 * time.Second,
@@ -240,6 +265,11 @@ func LoadWorkerConfig() (WorkerConfig, error) {
 		WorkerConcurrency:          32,
 		ExecutionLockGrace:         15 * time.Second,
 		ExecutionLockFallbackDelay: 5 * time.Second,
+		BackoffBase:                DefaultBackoffBase,
+		BackoffMultiplier:          DefaultBackoffMultiplier,
+		BackoffCap:                 DefaultBackoffCap,
+		BackoffJitterRatio:         DefaultBackoffJitterRatio,
+		BackoffJitterCap:           DefaultBackoffJitterCap,
 		MaxResponseSnippetBytes:    1024,
 		ShutdownDrainTimeout:       25 * time.Second,
 	}
@@ -258,6 +288,21 @@ func LoadWorkerConfig() (WorkerConfig, error) {
 		return WorkerConfig{}, err
 	}
 	if cfg.ExecutionLockFallbackDelay, err = envDuration("FERRY_EXECUTION_LOCK_FALLBACK_DELAY", cfg.ExecutionLockFallbackDelay); err != nil {
+		return WorkerConfig{}, err
+	}
+	if cfg.BackoffBase, err = envDuration("FERRY_BACKOFF_BASE", cfg.BackoffBase); err != nil {
+		return WorkerConfig{}, err
+	}
+	if cfg.BackoffMultiplier, err = envFloat64("FERRY_BACKOFF_MULTIPLIER", cfg.BackoffMultiplier); err != nil {
+		return WorkerConfig{}, err
+	}
+	if cfg.BackoffCap, err = envDuration("FERRY_BACKOFF_CAP", cfg.BackoffCap); err != nil {
+		return WorkerConfig{}, err
+	}
+	if cfg.BackoffJitterRatio, err = envFloat64("FERRY_BACKOFF_JITTER_RATIO", cfg.BackoffJitterRatio); err != nil {
+		return WorkerConfig{}, err
+	}
+	if cfg.BackoffJitterCap, err = envDuration("FERRY_BACKOFF_JITTER_CAP", cfg.BackoffJitterCap); err != nil {
 		return WorkerConfig{}, err
 	}
 	if cfg.MaxResponseSnippetBytes, err = envInt("FERRY_MAX_RESPONSE_SNIPPET_BYTES", cfg.MaxResponseSnippetBytes); err != nil {
@@ -309,6 +354,23 @@ func (c WorkerConfig) validate() error {
 	}
 	if c.ExecutionLockFallbackDelay <= 0 {
 		return fmt.Errorf("FERRY_EXECUTION_LOCK_FALLBACK_DELAY must be > 0")
+	}
+	// 环境变量层只做基础语法与零负值防呆；退避区间与组合关系由 domain.BackoffPolicy.Validate()
+	// 在 worker.NewWorker 启动构造时统一拦截，避免两处校验规则漂移。
+	if c.BackoffBase <= 0 {
+		return fmt.Errorf("FERRY_BACKOFF_BASE must be > 0")
+	}
+	if c.BackoffCap <= 0 {
+		return fmt.Errorf("FERRY_BACKOFF_CAP must be > 0")
+	}
+	if math.IsNaN(c.BackoffMultiplier) || math.IsInf(c.BackoffMultiplier, 0) || c.BackoffMultiplier <= 0 {
+		return fmt.Errorf("FERRY_BACKOFF_MULTIPLIER must be a finite number > 0")
+	}
+	if math.IsNaN(c.BackoffJitterRatio) || math.IsInf(c.BackoffJitterRatio, 0) || c.BackoffJitterRatio < 0 {
+		return fmt.Errorf("FERRY_BACKOFF_JITTER_RATIO must be a finite number >= 0")
+	}
+	if c.BackoffJitterCap < 0 {
+		return fmt.Errorf("FERRY_BACKOFF_JITTER_CAP must be >= 0")
 	}
 	if c.MaxResponseSnippetBytes <= 0 {
 		return fmt.Errorf("FERRY_MAX_RESPONSE_SNIPPET_BYTES must be > 0")
@@ -398,6 +460,18 @@ func envInt32(key string, fallback int32) (int32, error) {
 		return 0, fmt.Errorf("parse %s: %w", key, err)
 	}
 	return int32(parsed), nil
+}
+
+func envFloat64(key string, fallback float64) (float64, error) {
+	val, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s: %w", key, err)
+	}
+	return parsed, nil
 }
 
 func envDuration(key string, fallback time.Duration) (time.Duration, error) {

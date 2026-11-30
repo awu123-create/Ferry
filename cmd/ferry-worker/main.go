@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/awu123-create/ferry/internal/config"
+	"github.com/awu123-create/ferry/internal/domain"
 	"github.com/awu123-create/ferry/internal/infra/httpclient"
 	"github.com/awu123-create/ferry/internal/infra/kafka"
 	"github.com/awu123-create/ferry/internal/infra/pg"
@@ -105,9 +106,16 @@ func run() error {
 		redisClient,
 		sender,
 		worker.Config{
-			Concurrency:          cfg.WorkerConcurrency,
-			LockGrace:            cfg.ExecutionLockGrace,
-			LockFallbackDelay:    cfg.ExecutionLockFallbackDelay,
+			Concurrency:       cfg.WorkerConcurrency,
+			LockGrace:         cfg.ExecutionLockGrace,
+			LockFallbackDelay: cfg.ExecutionLockFallbackDelay,
+			Backoff: domain.BackoffPolicy{
+				Base:        cfg.BackoffBase,
+				Multiplier:  cfg.BackoffMultiplier,
+				Cap:         cfg.BackoffCap,
+				JitterRatio: cfg.BackoffJitterRatio,
+				JitterCap:   cfg.BackoffJitterCap,
+			},
 			ShutdownDrainTimeout: cfg.ShutdownDrainTimeout,
 		},
 	)

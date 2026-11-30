@@ -19,6 +19,8 @@ type endpointResp struct {
 type taskResp struct {
 	ID            uuid.UUID `json:"id"`
 	PayloadSHA256 string    `json:"payload_sha256"`
+	MaxAttempts   int       `json:"max_attempts"`
+	DeadlineAt    time.Time `json:"deadline_at"`
 }
 
 type errorEnvelope struct {

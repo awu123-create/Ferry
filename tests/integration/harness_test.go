@@ -25,6 +25,8 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/awu123-create/ferry/internal/api"
+	"github.com/awu123-create/ferry/internal/config"
+	"github.com/awu123-create/ferry/internal/domain"
 	"github.com/awu123-create/ferry/internal/infra/httpclient"
 	"github.com/awu123-create/ferry/internal/infra/kafka"
 	"github.com/awu123-create/ferry/internal/infra/pg"
@@ -114,6 +116,11 @@ type flowHarness struct {
 
 func newFlowHarness(t *testing.T) *flowHarness {
 	t.Helper()
+	return newFlowHarnessWithBackoff(t, domain.BackoffPolicy{})
+}
+
+func newFlowHarnessWithBackoff(t *testing.T, backoff domain.BackoffPolicy) *flowHarness {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping end-to-end integration test in -short mode")
 	}
@@ -171,8 +178,8 @@ func newFlowHarness(t *testing.T) *flowHarness {
 		redisCli,
 		[]api.ReadinessProbe{pgStore, producer, redisCli},
 		api.HandlerConfig{
-			DefaultMaxAttempts: 1,
-			DefaultTaskWindow:  24 * time.Hour,
+			DefaultMaxAttempts: config.DefaultMaxAttempts,
+			DefaultTaskWindow:  config.DefaultTaskWindow,
 			MaxPayloadBytes:    1 << 20,
 			CancelLockTTL:      10 * time.Second,
 		},
@@ -208,6 +215,7 @@ func newFlowHarness(t *testing.T) *flowHarness {
 		Concurrency:          8,
 		LockGrace:            10 * time.Second,
 		LockFallbackDelay:    500 * time.Millisecond,
+		Backoff:              backoff,
 		ShutdownDrainTimeout: 10 * time.Second,
 	})
 	if err != nil {

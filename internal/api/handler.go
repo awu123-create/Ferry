@@ -8,7 +8,7 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/awu123-create/ferry/internal/domain"
+	"github.com/awu123-create/ferry/internal/config"
 )
 
 const (
@@ -65,10 +65,10 @@ func NewHandler(
 		log = zap.NewNop()
 	}
 	if cfg.DefaultMaxAttempts <= 0 {
-		cfg.DefaultMaxAttempts = domain.MinTaskMaxAttempts
+		cfg.DefaultMaxAttempts = config.DefaultMaxAttempts
 	}
 	if cfg.DefaultTaskWindow <= 0 {
-		cfg.DefaultTaskWindow = 24 * time.Hour
+		cfg.DefaultTaskWindow = config.DefaultTaskWindow
 	}
 	if cfg.MaxPayloadBytes <= 0 {
 		cfg.MaxPayloadBytes = defaultMaxPayloadBytes

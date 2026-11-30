@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"github.com/awu123-create/ferry/internal/config"
 	"github.com/awu123-create/ferry/internal/domain"
 	"github.com/awu123-create/ferry/internal/logger"
 )
@@ -26,11 +27,12 @@ const (
 	finalCommitTimeout       = 5 * time.Second
 )
 
-// Config 配置 Worker 并发度、执行锁保护余量、抢锁争用兜底时长、优雅停机排空超时与时钟来源。
+// Config 配置 Worker 并发度、执行锁保护余量、抢锁争用兜底时长、退避策略、优雅停机排空超时与时钟来源。
 type Config struct {
 	Concurrency          int
 	LockGrace            time.Duration
 	LockFallbackDelay    time.Duration
+	Backoff              domain.BackoffPolicy
 	ShutdownDrainTimeout time.Duration
 	Clock                func() time.Time
 }
@@ -95,6 +97,19 @@ func NewWorker(
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
+	}
+	if cfg.Backoff == (domain.BackoffPolicy{}) {
+		// 零值回退到 config 包唯一收口的默认退避参数，构造期统一校验领域不变量。
+		cfg.Backoff = domain.BackoffPolicy{
+			Base:        config.DefaultBackoffBase,
+			Multiplier:  config.DefaultBackoffMultiplier,
+			Cap:         config.DefaultBackoffCap,
+			JitterRatio: config.DefaultBackoffJitterRatio,
+			JitterCap:   config.DefaultBackoffJitterCap,
+		}
+	}
+	if err := cfg.Backoff.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid backoff policy: %w", err)
 	}
 
 	return &Worker{
@@ -387,7 +402,7 @@ func (w *Worker) runLockedDelivery(parentCtx, preCtx context.Context, taskID uui
 	result := w.sender.Send(postCtx, req)
 
 	// Step E：领域分级演进状态并在单事务内追加 task_attempts + 复合乐观锁 CAS 更新 tasks。
-	transition, err := task.RecordOutcome(result, w.now())
+	transition, err := task.RecordOutcome(result, w.cfg.Backoff, w.now())
 	if err != nil {
 		return fmt.Errorf("record delivery outcome: %w", err)
 	}
@@ -402,6 +417,21 @@ func (w *Worker) runLockedDelivery(parentCtx, preCtx context.Context, taskID uui
 			zap.Int("replay_count", loadedReplay),
 			zap.Int("attempt", loadedAttempt),
 		)
+		return nil
+	}
+	if transition.NextStatus == domain.TaskStatusRetrying {
+		// RETRYING 必须把重试点写回延迟池：复用同一个 postCtx 共享锁超时预算，
+		// remaining 按事务提交完成后的时钟计算，确保 Redis 侧按剩余等待顺延。
+		// 写 Redis 失败只记 Warn 并正常放锁 Ack，交由短锁 TTL 与后续 Reconciliation 补回。
+		remaining := transition.NextRunAt.Sub(w.now())
+		if schedErr := w.delayed.ScheduleDelayed(postCtx, task.ID, transition.NextRunAt, remaining); schedErr != nil {
+			w.log.Warn(
+				"schedule retrying task to delayed pool failed; reconciliation will recover",
+				zap.String("task_id", task.ID.String()),
+				zap.Time("next_run_at", transition.NextRunAt),
+				zap.Error(schedErr),
+			)
+		}
 	}
 
 	return nil
