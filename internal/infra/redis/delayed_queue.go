@@ -159,7 +159,7 @@ func (c *Client) ScheduleDelayedBatch(ctx context.Context, items []domain.Outbox
 			return fmt.Errorf("schedule delayed batch: task id must not be empty")
 		}
 		keys = append(keys, cancelledDelayedKey(item.TaskID))
-		args = append(args, ceilUnixMilli(item.DeliverAt), item.TaskID.String())
+		args = append(args, domain.CeilUnixMilli(item.DeliverAt), item.TaskID.String())
 	}
 	if err := scheduleDelayedScript.Run(ctx, c.rdb, keys, args...).Err(); err != nil {
 		return fmt.Errorf("schedule delayed batch: %w", err)
@@ -174,7 +174,7 @@ func (c *Client) ScheduleDelayed(ctx context.Context, taskID uuid.UUID, runAt ti
 		return fmt.Errorf("schedule delayed task: task id must not be empty")
 	}
 	keys := []string{delayedQueueKey, delayedLeaseKey, cancelledDelayedKey(taskID)}
-	if err := scheduleDelayedScript.Run(ctx, c.rdb, keys, ceilDurationMillis(minDelay), ceilUnixMilli(runAt), taskID.String()).Err(); err != nil {
+	if err := scheduleDelayedScript.Run(ctx, c.rdb, keys, ceilDurationMillis(minDelay), domain.CeilUnixMilli(runAt), taskID.String()).Err(); err != nil {
 		return fmt.Errorf("schedule delayed task: %w", err)
 	}
 	return nil
@@ -281,17 +281,6 @@ func (c *Client) DeferContendedTask(ctx context.Context, taskID uuid.UUID, fallb
 		return fmt.Errorf("defer contended task: %w", err)
 	}
 	return nil
-}
-
-// ceilUnixMilli 把时间戳按毫秒向上取整。
-// PostgreSQL 存的时间带微秒，直接转毫秒会舍掉不足 1ms 的尾数，可能导致任务提前不到 1ms 被捞出，又被 Worker 判成没到点放回延迟池。
-func ceilUnixMilli(t time.Time) int64 {
-	utc := t.UTC()
-	ms := utc.UnixMilli()
-	if utc.Nanosecond()%int(time.Millisecond) != 0 {
-		return ms + 1
-	}
-	return ms
 }
 
 // ceilDurationMillis 把正时长按毫秒向上取整（非正时长返回 0），避免不足 1ms 或非整毫秒的 TTL 被向下截短。
