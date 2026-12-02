@@ -3,7 +3,12 @@ package api
 import (
 	"context"
 	"encoding/json/jsontext"
+	"fmt"
+	"maps"
 	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -216,6 +221,86 @@ func (h *Handler) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, toTaskResponse(task))
+}
+
+// handleListTasks 解析并校验查询串后按过滤条件返回倒序 Task 列表。
+// 仅接受 endpoint_id、status 与 limit 三个参数，每个参数必须恰好出现一次。
+func (h *Handler) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	vals, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, errCodeValidation, "invalid query string")
+		return
+	}
+
+	filter := domain.TaskListFilter{Limit: domain.DefaultTaskListLimit}
+
+	// 先按键名有序校验全部参数（未知键、重复出现次数），再按固定顺序解析已知键，
+	// 避免 map 遍历随机导致同类错误响应不确定。
+	for _, key := range slices.Sorted(maps.Keys(vals)) {
+		if len(vals[key]) != 1 {
+			writeErrorJSON(w, http.StatusBadRequest, errCodeValidation, fmt.Sprintf("query parameter %q must appear exactly once", key))
+			return
+		}
+		switch key {
+		case "endpoint_id", "status", "limit":
+		default:
+			writeErrorJSON(w, http.StatusBadRequest, errCodeValidation, fmt.Sprintf("unknown query parameter %q", key))
+			return
+		}
+	}
+
+	if raw, ok := vals["endpoint_id"]; ok {
+		endpointID, err := uuid.Parse(strings.TrimSpace(raw[0]))
+		if err != nil {
+			writeErrorJSON(w, http.StatusBadRequest, errCodeInvalidEndpointID, "endpoint_id must be a valid UUID")
+			return
+		}
+		filter.EndpointID = &endpointID
+	}
+	if raw, ok := vals["status"]; ok {
+		status, err := domain.ParseTaskStatus(raw[0])
+		if err != nil {
+			writeErrorJSON(w, http.StatusBadRequest, errCodeValidation, "status must be a known task status")
+			return
+		}
+		filter.Status = &status
+	}
+	if raw, ok := vals["limit"]; ok {
+		limit, err := strconv.Atoi(strings.TrimSpace(raw[0]))
+		if err != nil || limit < 1 || limit > domain.MaxTaskListLimit {
+			writeErrorJSON(w, http.StatusBadRequest, errCodeValidation, fmt.Sprintf("limit must be between 1 and %d", domain.MaxTaskListLimit))
+			return
+		}
+		filter.Limit = limit
+	}
+
+	tasks, err := h.tasks.ListTasks(r.Context(), filter)
+	if err != nil {
+		h.writeDomainError(w, err)
+		return
+	}
+	resp := make([]taskResponse, 0, len(tasks))
+	for _, task := range tasks {
+		resp = append(resp, toTaskResponse(task))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": resp})
+}
+
+// handleReplayTask 将单条 DEAD_LETTER 任务重置回 PENDING 并登记新的调度窗口，返回 202 Accepted。
+func (h *Handler) handleReplayTask(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, errCodeInvalidTaskID, "task id must be a valid UUID")
+		return
+	}
+
+	ctx := logger.WithTaskID(r.Context(), id)
+	task, err := h.tasks.ReplayTask(ctx, id, h.cfg.DefaultTaskWindow, h.now())
+	if err != nil {
+		h.writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, toTaskResponse(task))
 }
 
 func resolveIdempotencyKey(headerVal, bodyVal string) (string, error) {

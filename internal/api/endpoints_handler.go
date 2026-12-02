@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json/v2"
 	"net/http"
 	"time"
 
@@ -158,9 +157,4 @@ func (h *Handler) handleUpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, toEndpointResponse(ep))
-}
-
-func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-	return json.UnmarshalRead(r.Body, dst)
 }

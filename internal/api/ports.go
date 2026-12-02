@@ -21,8 +21,11 @@ type EndpointStore interface {
 type TaskStore interface {
 	CreateTaskIdempotent(ctx context.Context, task domain.Task) (domain.CreateTaskResult, error)
 	GetTask(ctx context.Context, id uuid.UUID) (domain.Task, error)
+	ListTasks(ctx context.Context, filter domain.TaskListFilter) ([]domain.Task, error)
 	ListDeliveryAttempts(ctx context.Context, taskID uuid.UUID) ([]domain.DeliveryAttempt, error)
 	CancelTask(ctx context.Context, taskID uuid.UUID, now time.Time) (domain.Task, error)
+	ReplayTask(ctx context.Context, taskID uuid.UUID, defaultWindow time.Duration, now time.Time) (domain.Task, error)
+	ReplayDeadLetters(ctx context.Context, filter domain.DeadLetterReplayFilter, defaultWindow time.Duration, now time.Time) (domain.DeadLetterReplayResult, error)
 }
 
 // ExecutionLocker 提供 Worker 在途投递与 API 取消操作之间的执行互斥保护。
