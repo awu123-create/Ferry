@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -82,13 +85,27 @@ func (rec *receiver) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 故障注入参数先于 delay_ms 睡眠与统计记录完成解析与校验；
+	// 校验失败的请求不睡眠、不递增 totalReceived、不写入 tasks 统计。
+	query := r.URL.Query()
+	failFirst, hasFailFirst, failRate, hasFailRate, err := parseFailInjection(query)
+	if err != nil {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
 	taskID := strings.TrimSpace(r.Header.Get("X-Ferry-Task-ID"))
+	if hasFailFirst && taskID == "" {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]string{"error": "fail_first requires non-empty X-Ferry-Task-ID header"})
+		return
+	}
+
 	attemptNo, _ := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Ferry-Attempt")))
 	sigHeader := r.Header.Get("X-Ferry-Signature")
 	tsHeader := strings.TrimSpace(r.Header.Get("X-Ferry-Timestamp"))
 
 	secret := rec.defaultSecret
-	if querySecret := r.URL.Query().Get("secret"); querySecret != "" {
+	if querySecret := query.Get("secret"); querySecret != "" {
 		secret = querySecret
 	}
 
@@ -111,17 +128,20 @@ func (rec *receiver) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	statusCode := rec.resolveStatus(r)
-	if !sigValid {
-		statusCode = http.StatusUnauthorized
-	}
-
-	if retryAfter := strings.TrimSpace(r.URL.Query().Get("retry_after")); retryAfter != "" {
-		w.Header().Set("Retry-After", retryAfter)
-	}
+	retryAfter := strings.TrimSpace(query.Get("retry_after"))
 
 	sha := domain.ComputePayloadSHA256(body)
-	rec.record(taskID, attemptNo, statusCode, sha, string(body), sigChecked, sigValid)
+	// 单次互斥临界区内一次性完成递增计数、判定响应状态码与更新统计，
+	// 保证同 task_id 并发请求的 fail_first 判定原子可见。
+	statusCode := rec.record(
+		r, taskID, attemptNo, sha, string(body), sigChecked, sigValid,
+		failFirst, hasFailFirst, failRate, hasFailRate,
+	)
+
+	// Retry-After 仅在最终状态码 >= 400 且查询串显式携带非空值时写入。
+	if retryAfter != "" && statusCode >= http.StatusBadRequest {
+		w.Header().Set("Retry-After", retryAfter)
+	}
 
 	rec.log.Info(
 		"chaos receiver handled delivery",
@@ -141,6 +161,42 @@ func (rec *receiver) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		"signature_valid":   sigValid,
 		"payload_sha256":    sha,
 	})
+}
+
+// parseFailInjection 解析并校验互斥的 fail_first / fail_rate 故障注入参数：
+// 同键重复出现、两键同传、空值、非非负整数与非 [0,1] 有限浮点均返回错误。
+func parseFailInjection(query url.Values) (failFirst int, hasFailFirst bool, failRate float64, hasFailRate bool, err error) {
+	firstVals, firstOK := query["fail_first"]
+	rateVals, rateOK := query["fail_rate"]
+	if len(firstVals) > 1 || len(rateVals) > 1 {
+		return 0, false, 0, false, errors.New("fail_first and fail_rate must appear at most once")
+	}
+	if firstOK && rateOK {
+		return 0, false, 0, false, errors.New("fail_first and fail_rate are mutually exclusive")
+	}
+	if firstOK {
+		raw := strings.TrimSpace(firstVals[0])
+		if raw == "" {
+			return 0, false, 0, false, errors.New("fail_first must not be empty")
+		}
+		n, parseErr := strconv.Atoi(raw)
+		if parseErr != nil || n < 0 {
+			return 0, false, 0, false, errors.New("fail_first must be a non-negative integer")
+		}
+		return n, true, 0, false, nil
+	}
+	if rateOK {
+		raw := strings.TrimSpace(rateVals[0])
+		if raw == "" {
+			return 0, false, 0, false, errors.New("fail_rate must not be empty")
+		}
+		p, parseErr := strconv.ParseFloat(raw, 64)
+		if parseErr != nil || math.IsNaN(p) || math.IsInf(p, 0) || p < 0 || p > 1 {
+			return 0, false, 0, false, errors.New("fail_rate must be a finite number between 0 and 1")
+		}
+		return 0, false, p, true, nil
+	}
+	return 0, false, 0, false, nil
 }
 
 func (rec *receiver) resolveDelay(r *http.Request) time.Duration {
@@ -166,30 +222,62 @@ func (rec *receiver) resolveStatus(r *http.Request) int {
 	return rec.defaultStatus
 }
 
+// record 在单次互斥临界区内递增接收计数、结合故障注入参数判定本次响应状态码，
+// 并更新 totalReceived 与 tasks 统计后返回最终状态码。
 func (rec *receiver) record(
+	r *http.Request,
 	taskID string,
-	attemptNo, statusCode int,
+	attemptNo int,
 	sha, body string,
 	sigChecked, sigValid bool,
-) {
+	failFirst int, hasFailFirst bool,
+	failRate float64, hasFailRate bool,
+) int {
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
 
 	rec.totalReceived++
-	if taskID == "" {
-		return
+
+	statusCode := rec.resolveStatus(r)
+	if hasFailFirst || hasFailRate {
+		// fail_first 复用累计接收次数判定：递增后的第 nextCount 次接收在 N 以内即注入失败；
+		// fail_rate 用并发安全的 rand.Float64() 采样，取值 [0.0, 1.0)：p == 0 恒不失败，p == 1 恒失败。
+		nextCount := 0
+		if taskID != "" {
+			nextCount = rec.tasks[taskID].Count + 1
+		}
+		shouldFail := false
+		if hasFailFirst {
+			shouldFail = nextCount <= failFirst
+		} else {
+			shouldFail = rand.Float64() < failRate
+		}
+		if shouldFail {
+			if statusCode < http.StatusBadRequest {
+				statusCode = http.StatusInternalServerError
+			}
+		} else {
+			statusCode = http.StatusOK
+		}
 	}
-	stat := rec.tasks[taskID]
-	stat.TaskID = taskID
-	stat.Count++
-	stat.SignatureChecked = sigChecked
-	stat.SignatureValid = sigValid
-	stat.LastAttempt = attemptNo
-	stat.LastStatus = statusCode
-	stat.LastPayloadSHA256 = sha
-	stat.LastBody = body
-	stat.LastReceivedAt = time.Now().UTC()
-	rec.tasks[taskID] = stat
+	// 开启验签且验签失败时，401 维持最高优先级覆盖（接收次数与 LastStatus 同步按 401 记录）。
+	if !sigValid {
+		statusCode = http.StatusUnauthorized
+	}
+	if taskID != "" {
+		stat := rec.tasks[taskID]
+		stat.TaskID = taskID
+		stat.Count++
+		stat.SignatureChecked = sigChecked
+		stat.SignatureValid = sigValid
+		stat.LastAttempt = attemptNo
+		stat.LastStatus = statusCode
+		stat.LastPayloadSHA256 = sha
+		stat.LastBody = body
+		stat.LastReceivedAt = time.Now().UTC()
+		rec.tasks[taskID] = stat
+	}
+	return statusCode
 }
 
 func (rec *receiver) handleStats(w http.ResponseWriter, _ *http.Request) {
