@@ -20,6 +20,8 @@ var (
 	ErrIdempotencyConflict = errors.New("idempotency key conflict")
 	// ErrTaskNotCancellable 表示 Task 已处于终态，不允许再取消。
 	ErrTaskNotCancellable = errors.New("task cannot be cancelled")
+	// ErrTaskNotReplayable 表示 Task 当前不处于 DEAD_LETTER 状态，不允许执行重放。
+	ErrTaskNotReplayable = errors.New("task cannot be replayed")
 	// ErrTaskExecutionInFlight 表示另一个 Worker 正在持有该 Task 的 Execution Lock（执行互斥锁）。
 	ErrTaskExecutionInFlight = errors.New("task execution is in flight")
 )

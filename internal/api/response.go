@@ -23,6 +23,7 @@ const (
 	errCodeTaskNotFound          = "TASK_NOT_FOUND"
 	errCodeIdempotencyConflict   = "IDEMPOTENCY_CONFLICT"
 	errCodeTaskNotCancellable    = "TASK_NOT_CANCELLABLE"
+	errCodeTaskNotReplayable     = "TASK_NOT_REPLAYABLE"
 	errCodeTaskExecutionInFlight = "TASK_EXECUTION_IN_FLIGHT"
 	errCodeGatewayTimeout        = "GATEWAY_TIMEOUT"
 	errCodeInternal              = "INTERNAL_ERROR"
@@ -75,6 +76,8 @@ func (h *Handler) writeDomainError(w http.ResponseWriter, err error) {
 		h.writeSentinelError(w, http.StatusConflict, errCodeIdempotencyConflict, domain.ErrIdempotencyConflict, err)
 	case errors.Is(err, domain.ErrTaskNotCancellable):
 		h.writeSentinelError(w, http.StatusConflict, errCodeTaskNotCancellable, domain.ErrTaskNotCancellable, err)
+	case errors.Is(err, domain.ErrTaskNotReplayable):
+		h.writeSentinelError(w, http.StatusConflict, errCodeTaskNotReplayable, domain.ErrTaskNotReplayable, err)
 	case errors.Is(err, domain.ErrTaskExecutionInFlight):
 		h.writeSentinelError(w, http.StatusConflict, errCodeTaskExecutionInFlight, domain.ErrTaskExecutionInFlight, err)
 	case errors.Is(err, context.DeadlineExceeded):

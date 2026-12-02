@@ -162,13 +162,13 @@
 | Worker 标记失败重试 (`RETRYING`) | `PENDING`、`RETRYING` | 单事务追加 `task_attempts`、递增 `attempt`、写入退避后的 `next_run_at`（带复合乐观锁条件）；事务提交后仍在锁内复用同一个 `postCtx` 截止时间按提交完成后的剩余等待将 `task_id` 写入 `ferry:delayed`（写失败记 `Warn` 后放锁 Ack，极端断连由 Reconciler 兜底） |
 | Worker 标记死信 (`DEAD_LETTER`) | `PENDING`、`RETRYING` | 不可重试 4xx 或非标准状态码（`UNEXPECTED_HTTP_STATUS`，写 `task_attempts`）、超过 `max_attempts`（优先于 `Deadline` 检查）、算出的下次退避或当前已超 `deadline_at`、或 `Endpoint` 禁用（未发 HTTP 时不写 `task_attempts`）时通过复合乐观锁 CAS 落入，记录 `completed_at` |
 | 手动取消 (`CANCELLED`) | `PENDING`、`RETRYING`（且抢占到 `Execution Lock`） | 自身先执行 `SET NX` 抢占 `Execution Lock`（抢不到说明正在执行，立即返回 `409 Conflict`）；整条持锁链路（抢锁、PG 取消事务、写入固定 `10m` TTL 取消标记 `ferry:delayed:cancelled:<id>` 与清理 `ferry:delayed`/`ferry:delayed:lease`、释放锁）共享同一 `<= min(5s, 0.75 * CancelLockTTL)` 截止时间，PG 单事务内执行 `WHERE id = $1 AND status IN ('PENDING','RETRYING')` 置 `CANCELLED` 并 `DELETE FROM outbox WHERE task_id = $1`（与在途 Outbox Relay 行锁串行），提交后即便客户端断连仍可在剩余锁内截止时间完成延迟池清理与放锁 |
-| 死信重放 (`DEAD_LETTER -> PENDING`) | `DEAD_LETTER` | 使用 `FOR UPDATE SKIP LOCKED` 加锁更新 `status='PENDING', attempt=0, replay_count=replay_count+1, next_run_at=now(), deadline_at=now()+default_ttl`, 并同事务写 `outbox` |
+| 死信重放 (`DEAD_LETTER -> PENDING`) | `DEAD_LETTER` | 单条 `POST /v1/tasks/{id}/replay` 用阻塞 `FOR UPDATE` 行锁串行化并发重放（恰好一个成功、其余 `409 TASK_NOT_REPLAYABLE`）；批量 `POST /v1/dlq/replay` 用 `FOR UPDATE OF tasks SKIP LOCKED` 按 `completed_at ASC, id ASC` 先进死信先重放，单条集合 `UPDATE` 重置 `status='PENDING', attempt=0, replay_count=replay_count+1, next_run_at=now(), deadline_at=now()+default_ttl`，并同事务单条批量写 `outbox`；禁用端点死信只汇总不重放 |
 
 ---
 
 ## 五、目标数据库表结构设计（PostgreSQL 16）
 
-全系统目标数据模型收敛为 **4 张核心表**（以下为完整目标架构契约；遵循 [docs/standards/database.md](./standards/database.md) 的调用方原则，4 张基础表、幂等唯一约束、`outbox` 索引与触发器已由 `migrations/0001_init.sql` 落地，`tasks_reconcile_idx` 已由 `migrations/0002_add_tasks_reconcile_index.sql` 随 Reconciler 生产查询落地，`tasks_dlq_idx` 等其余部分索引随对应 Milestone 的生产查询按需增量迁移引入）：
+全系统目标数据模型收敛为 **4 张核心表**（以下为完整目标架构契约；遵循 [docs/standards/database.md](./standards/database.md) 的调用方原则，4 张基础表、幂等唯一约束、`outbox` 索引与触发器已由 `migrations/0001_init.sql` 落地，`tasks_reconcile_idx` 已由 `migrations/0002_add_tasks_reconcile_index.sql` 随 Reconciler 生产查询落地，控制面任务列表与死信重放的 4 条列表索引与 2 条 `DEAD_LETTER` 部分索引已由 `migrations/0003_add_task_query_and_replay_indexes.sql` 随 `GET /v1/tasks` 与单条/批量重放生产查询落地）：
 
 ```sql
 CREATE TABLE endpoints (
@@ -216,9 +216,26 @@ CREATE INDEX tasks_reconcile_idx
     ON tasks (next_run_at ASC, id ASC)
     WHERE status IN ('PENDING', 'RETRYING');
 
--- 3. 部分索引（DLQ 列表与批量重放专用）：加速按 Endpoint 与创建时间筛选死信
-CREATE INDEX tasks_dlq_idx
-    ON tasks (endpoint_id, created_at DESC)
+-- 3. 列表索引（控制面 GET /v1/tasks 专用）：created_at DESC, id DESC 倒序与 Limit 截断
+CREATE INDEX tasks_list_created_idx
+    ON tasks (created_at DESC, id DESC);
+
+CREATE INDEX tasks_list_status_created_idx
+    ON tasks (status, created_at DESC, id DESC);
+
+CREATE INDEX tasks_list_endpoint_created_idx
+    ON tasks (endpoint_id, created_at DESC, id DESC);
+
+CREATE INDEX tasks_list_endpoint_status_created_idx
+    ON tasks (endpoint_id, status, created_at DESC, id DESC);
+
+-- 4. 部分索引（死信检索与批量重放专用）：只索引 DEAD_LETTER 终态，先进死信（completed_at ASC）先重放
+CREATE INDEX tasks_dlq_endpoint_completed_idx
+    ON tasks (endpoint_id, completed_at ASC, id ASC)
+    WHERE status = 'DEAD_LETTER';
+
+CREATE INDEX tasks_dlq_completed_idx
+    ON tasks (completed_at ASC, id ASC)
     WHERE status = 'DEAD_LETTER';
 
 CREATE TABLE task_attempts (
@@ -306,7 +323,7 @@ CREATE TRIGGER outbox_notify_trg
 
 ### 7.2 GORM + Goose 协作边界
 
-1. **DDL 归 Goose，DML 归 GORM**：业务层不手写裸 SQL 字符串，所有表结构、部分索引（`tasks_reconcile_idx`、`tasks_dlq_idx`）及 `outbox_notify_trg` 触发器由 `goose` 管理；
+1. **DDL 归 Goose，DML 归 GORM**：业务层不手写裸 SQL 字符串，所有表结构、部分索引（`tasks_reconcile_idx`、`tasks_dlq_endpoint_completed_idx`、`tasks_dlq_completed_idx`）及 `outbox_notify_trg` 触发器由 `goose` 管理；
 2. **并发原语走 GORM `clause`**：入口幂等用 `clause.OnConflict{DoNothing: true}`，Outbox 抢占与死信批量重放用 `clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}`，状态机用条件 `Updates` 校验 `RowsAffected`；
 3. **Outbox 低延迟监听**：`outbox` 插入通知由迁移触发器 `notify_ferry_outbox()` 自动发出，Go 端 Relay 直接从 `gorm.io/driver/postgres` 底层复用的 `pgx` 连接调用 `WaitForNotification(ctx)` 唤醒，无需额外驱动。
 
@@ -341,12 +358,12 @@ Ferry/
 ├── cmd/                       # 入口组装根（ferry-server / ferry-worker / chaos-receiver 已实现，ferry-bench 留待 M3）
 ├── internal/
 │   ├── domain/                # 纯 Go 领域核（endpoint / task / delivery / backoff / errors）
-│   ├── api/                   # 控制面 REST API、错误脱敏与抢锁取消（含延迟池清理）
+│   ├── api/                   # 控制面 REST API、错误脱敏、任务列表与单条/批量死信重放、抢锁取消（含延迟池清理）
 │   ├── scheduler/             # 双通道 OutboxRelay（LISTEN/NOTIFY + 定时兜底）、DelayedForwarder（30s 租约转发）与 Reconciler（60s 对账自愈）
 │   ├── worker/                # Step A~E 投递执行、争用/早到延迟池保底回写与 SIGTERM 优雅停机排空
-│   ├── infra/                 # pg / redis / kafka / httpclient 出站适配器与真容器测试
+│   ├── infra/                 # pg / redis / kafka / httpclient 出站适配器与真容器测试（pg 含任务列表读取与 FOR UPDATE SKIP LOCKED 死信重放事务）
 │   └── config/, logger/, metrics/
-├── migrations/                # Goose 迁移 embed.go、0001_init.sql 与 0002_add_tasks_reconcile_index.sql（tasks_reconcile_idx 部分索引）
+├── migrations/                # Goose 迁移 embed.go、0001_init.sql、0002_add_tasks_reconcile_index.sql 与 0003_add_task_query_and_replay_indexes.sql（列表索引与死信部分索引）
 ├── tests/integration/         # 真实 PG + Kafka + Redis 端到端集成测试 (*_integration_test.go)
 ├── deploy/                    # docker-compose.yml（PostgreSQL 16 / Kafka 3.9 KRaft / Redis 7.4）
 ├── scripts/                   # check_adr.sh / check_scripts.sh 静态校验与 verify_m1.sh 多进程黑盒验收脚本

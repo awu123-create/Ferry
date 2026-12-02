@@ -114,9 +114,12 @@ func (h *Handler) registerRoutes() {
 	v1.HandleFunc("PATCH /v1/endpoints/{id}", h.handleUpdateEndpoint)
 
 	v1.HandleFunc("POST /v1/tasks", h.handleCreateTask)
+	v1.HandleFunc("GET /v1/tasks", h.handleListTasks)
 	v1.HandleFunc("GET /v1/tasks/{id}", h.handleGetTask)
 	v1.HandleFunc("GET /v1/tasks/{id}/attempts", h.handleListTaskAttempts)
 	v1.HandleFunc("POST /v1/tasks/{id}/cancel", h.handleCancelTask)
+	v1.HandleFunc("POST /v1/tasks/{id}/replay", h.handleReplayTask)
+	v1.HandleFunc("POST /v1/dlq/replay", h.handleReplayDeadLetters)
 
 	h.mux.Handle("/v1/", withRequestTimeout(v1, defaultRequestTimeout))
 }

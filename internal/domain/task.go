@@ -18,6 +18,11 @@ const (
 	// MinTaskMaxAttempts 与 MaxTaskMaxAttempts 定义 Task.MaxAttempts 的合法闭区间（与数据库 CHECK 约束一致）。
 	MinTaskMaxAttempts = 1
 	MaxTaskMaxAttempts = 20
+	// DefaultTaskListLimit 与 MaxTaskListLimit 定义控制面任务列表查询的默认条数与单次合法上限。
+	DefaultTaskListLimit = 50
+	MaxTaskListLimit     = 200
+	// MaxDeadLetterReplayBatch 定义死信批量 Replay 的单次事务最大处理条数。
+	MaxDeadLetterReplayBatch = 500
 	// maxFutureDeliveryWindow 限制创建 Task 时最多只能预约未来 30 天内（含 30 天整），防止误传很远的未来时间长期占着延迟池。
 	maxFutureDeliveryWindow = 30 * 24 * time.Hour
 	// EarlyArrivalClockSkewTolerance 给立即任务留出 1s 的机器时间误差容忍，避免刚创建就因为 Worker 时钟稍慢被当成没到点。
@@ -98,6 +103,36 @@ type Task struct {
 type CreateTaskResult struct {
 	Task    Task
 	Created bool
+}
+
+// TaskListFilter 封装控制面查询 Task 列表的校验后过滤条件。
+type TaskListFilter struct {
+	EndpointID *uuid.UUID
+	Status     *TaskStatus
+	Limit      int
+}
+
+// DeadLetterReplayFilter 封装死信批量 Replay 的筛选条件。
+// TaskIDs 非 nil 表示勾选模式（1..500 个无重复 UUID）；nil 表示按条件筛选模式。
+type DeadLetterReplayFilter struct {
+	TaskIDs    []uuid.UUID
+	EndpointID *uuid.UUID
+	From       *time.Time
+	To         *time.Time
+}
+
+// SkippedDisabledEndpoint 汇总因目标 Endpoint 处于禁用态而在批量 Replay 中被跳过的死信统计。
+type SkippedDisabledEndpoint struct {
+	EndpointID   uuid.UUID
+	Name         string
+	SkippedCount int
+}
+
+// DeadLetterReplayResult 汇总单次批量死信 Replay 事务的执行结果。
+type DeadLetterReplayResult struct {
+	TaskIDs                  []uuid.UUID
+	Truncated                bool
+	SkippedDisabledEndpoints []SkippedDisabledEndpoint
 }
 
 // NewTaskParams 封装创建 Task 所需的校验后入参。
@@ -266,10 +301,24 @@ func (t Task) EvaluatePreDelivery(ep Endpoint, now time.Time) (PreDeliveryDecisi
 }
 
 func (t Task) isEarlyArrival(now time.Time) bool {
-	if t.NextRunAt.After(t.CreatedAt) || t.Attempt > 0 || t.Status == TaskStatusRetrying {
+	if t.isScheduledOrDeferred() {
 		return now.Before(t.NextRunAt)
 	}
 	return now.Add(EarlyArrivalClockSkewTolerance).Before(t.NextRunAt)
+}
+
+// isScheduledOrDeferred 判定 Task 是否属于预约、退避重试或已被对账向后对齐的严格排期范畴：
+// 这类任务必须等到 now >= NextRunAt 才放行。重放后首轮待立即投递的任务
+// （ReplayCount > 0 且 Attempt == 0 且 NextRunAt 未晚于 UpdatedAt）不在此列，
+// 与新建立即任务一样享受 EarlyArrivalClockSkewTolerance 跨机时钟误差容忍度。
+func (t Task) isScheduledOrDeferred() bool {
+	if t.Attempt > 0 || t.Status == TaskStatusRetrying {
+		return true
+	}
+	if t.ReplayCount == 0 && t.NextRunAt.After(t.CreatedAt) {
+		return true
+	}
+	return t.NextRunAt.After(t.UpdatedAt)
 }
 
 // RecordOutcome 对出站 DeliveryResult 进行分级，演进 Task 状态并生成只追加 DeliveryAttempt 记录，
@@ -379,6 +428,32 @@ func (t *Task) Cancel(now time.Time) error {
 	ts := now.UTC()
 	t.Status = TaskStatusCancelled
 	t.CompletedAt = &ts
+	t.UpdatedAt = ts
+	return nil
+}
+
+// Replay 将处于 DEAD_LETTER 终态且目标 Endpoint 已启用的 Task 重置回 PENDING 待投递状态：
+// 清零尝试计数、写入新的 Deadline 窗口并在同事务由调用方登记 Outbox 调度意图。
+// MaxAttempts、Payload、Headers 与 CreatedAt 保持不变。
+func (t *Task) Replay(ep Endpoint, defaultWindow time.Duration, now time.Time) error {
+	if t.Status != TaskStatusDeadLetter {
+		return ErrTaskNotReplayable
+	}
+	if !ep.Enabled {
+		return ErrEndpointDisabled
+	}
+	if defaultWindow <= 0 {
+		return NewValidationError("default_window", "must be > 0")
+	}
+
+	ts := now.UTC()
+	t.Status = TaskStatusPending
+	t.Attempt = 0
+	t.ReplayCount++
+	t.NextRunAt = ts
+	t.DeadlineAt = ts.Add(defaultWindow)
+	t.LastError = ""
+	t.CompletedAt = nil
 	t.UpdatedAt = ts
 	return nil
 }

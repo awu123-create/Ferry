@@ -319,13 +319,19 @@ type taskResp struct {
 	PayloadSHA256 string         `json:"payload_sha256"`
 	Status        string         `json:"status"`
 	Attempt       int            `json:"attempt"`
+	ReplayCount   int            `json:"replay_count"`
 	LastError     string         `json:"last_error"`
 }
 
+type tasksListResp struct {
+	Items []taskResp `json:"items"`
+}
+
 type attemptResp struct {
-	HTTPStatus int    `json:"http_status"`
-	ErrorKind  string `json:"error_kind"`
-	AttemptNo  int    `json:"attempt_no"`
+	HTTPStatus  int    `json:"http_status"`
+	ErrorKind   string `json:"error_kind"`
+	AttemptNo   int    `json:"attempt_no"`
+	ReplayCount int    `json:"replay_count"`
 }
 
 type attemptsListResp struct {
@@ -379,6 +385,19 @@ func (h *flowHarness) listAttempts(id uuid.UUID) []attemptResp {
 	var out attemptsListResp
 	if err := json.Unmarshal(body, &out); err != nil {
 		h.t.Fatalf("decode attempts response: %v", err)
+	}
+	return out.Items
+}
+
+func (h *flowHarness) listTasks(rawQuery string) []taskResp {
+	h.t.Helper()
+	status, body := h.doJSON(http.MethodGet, "/v1/tasks?"+rawQuery, nil, nil)
+	if status != http.StatusOK {
+		h.t.Fatalf("list tasks %q expected 200, got %d: %s", rawQuery, status, body)
+	}
+	var out tasksListResp
+	if err := json.Unmarshal(body, &out); err != nil {
+		h.t.Fatalf("decode tasks list response: %v", err)
 	}
 	return out.Items
 }
