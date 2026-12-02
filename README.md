@@ -52,6 +52,7 @@ make migrate                   # 执行内嵌 Goose 数据库迁移
 
 ```bash
 make verify-m1                 # 启动本地接收靶场、server 与 worker，验证幂等创建、签名投递、取消互斥与优雅停机
+make verify-m2                 # 验证 deliver_at 定时投递、500 指数退避与 429 Retry-After 恢复、死信筛选与批量重放、Redis FLUSHALL 对账自愈
 ```
 
 ### 3. 手动启动服务并提交任务

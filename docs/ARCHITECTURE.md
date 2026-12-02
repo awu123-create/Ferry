@@ -334,7 +334,7 @@ CREATE TRIGGER outbox_notify_trg
 - **[Makefile](../Makefile)**：统一封装本地工具安装、代码格式、ADR 引用门禁、脚本校验、静态检查、短单测、真容器集成测试、容器编排、数据库迁移与黑盒验收入口；
 - **[.golangci.yml](../.golangci.yml)（v2）**：强制执行跨包分层白名单（`depguard`）、Go 1.27 `encoding/json/v2`、黑盒测试包名、测试辅助函数规范与时间注入约束；
 - **[.pre-commit-config.yaml](../.pre-commit-config.yaml)**：串联基础文件卫生、系统 `shellcheck` 与 `bash -n` 脚本检查、ADR 编号与完整路径校验、`gofmt`、静态检查与短单测；
-- **[.github/workflows/ci.yml](../.github/workflows/ci.yml)**：并行运行 `verify`（格式、ADR 门禁、脚本、全量 lint、竞态短单测与构建）与 `integration`（真实 PG/Kafka/Redis 容器集成测试与 Milestone 1 黑盒验收），与仓库 `Protect main` 规则集一致。
+- **[.github/workflows/ci.yml](../.github/workflows/ci.yml)**：并行运行 `verify`（格式、ADR 门禁、脚本、全量 lint、竞态短单测与构建）与 `integration`（真实 PG/Kafka/Redis 容器集成测试，随后跑 Milestone 1 与 Milestone 2 黑盒验收——后者覆盖 `deliver_at` 定时投递、指数退避与 `Retry-After` 恢复、死信筛选与批量重放、Redis `FLUSHALL` 对账自愈），与仓库 `Protect main` 规则集一致。
 
 ---
 
@@ -366,7 +366,7 @@ Ferry/
 ├── migrations/                # Goose 迁移 embed.go、0001_init.sql、0002_add_tasks_reconcile_index.sql 与 0003_add_task_query_and_replay_indexes.sql（列表索引与死信部分索引）
 ├── tests/integration/         # 真实 PG + Kafka + Redis 端到端集成测试 (*_integration_test.go)
 ├── deploy/                    # docker-compose.yml（PostgreSQL 16 / Kafka 3.9 KRaft / Redis 7.4）
-├── scripts/                   # check_adr.sh / check_scripts.sh 静态校验与 verify_m1.sh 多进程黑盒验收脚本
+├── scripts/                   # check_adr.sh / check_scripts.sh 静态校验与 verify_m1.sh / verify_m2.sh 多进程黑盒验收脚本
 └── docs/
     ├── ARCHITECTURE.md        # 本架构设计总纲
     ├── adr/                   # ADR 0001 ~ 0008
