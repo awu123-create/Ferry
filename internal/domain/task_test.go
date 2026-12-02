@@ -523,3 +523,202 @@ func TestTask_RecordOutcomeRetrySettlement(t *testing.T) {
 		}
 	})
 }
+
+func TestTask_ReplayResetsLifecycleAndValidatesGuards(t *testing.T) {
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	enabled, err := domain.NewEndpoint(domain.NewEndpointParams{
+		Name:      "replay-orders",
+		TargetURL: "http://localhost:8081/webhook",
+	}, now)
+	if err != nil {
+		t.Fatalf("NewEndpoint failed: %v", err)
+	}
+	disabled := enabled
+	disabled.ID = uuid.New()
+	disabled.Enabled = false
+
+	// 数小时前创建、历经一轮投递失败后进入 DEAD_LETTER 的任务。
+	createdAt := now.Add(-6 * time.Hour)
+	completedAt := now.Add(-30 * time.Minute)
+	newDeadLetter := func() domain.Task {
+		return domain.Task{
+			ID:             uuid.New(),
+			EndpointID:     enabled.ID,
+			IdempotencyKey: "replay-1",
+			Payload:        []byte(`{"k":1}`),
+			PayloadSHA256:  domain.ComputePayloadSHA256([]byte(`{"k":1}`)),
+			Headers:        map[string]string{"X-Trace-ID": "trace-9"},
+			Status:         domain.TaskStatusDeadLetter,
+			Attempt:        3,
+			MaxAttempts:    6,
+			NextRunAt:      completedAt,
+			DeadlineAt:     createdAt.Add(time.Hour),
+			LastError:      domain.DeadLetterReasonMaxAttemptsExhausted,
+			ReplayCount:    0,
+			CreatedAt:      createdAt,
+			UpdatedAt:      completedAt,
+			CompletedAt:    &completedAt,
+		}
+	}
+
+	cases := []struct {
+		name      string
+		mutate    func(task *domain.Task)
+		ep        domain.Endpoint
+		window    time.Duration
+		wantErr   error
+		wantField string
+	}{
+		{
+			name:   "success_resets_lifecycle_and_keeps_business_facts",
+			ep:     enabled,
+			window: 2 * time.Hour,
+		},
+		{
+			name:    "pending_returns_not_replayable_before_disabled_check",
+			mutate:  func(task *domain.Task) { task.Status = domain.TaskStatusPending },
+			ep:      disabled,
+			wantErr: domain.ErrTaskNotReplayable,
+		},
+		{
+			name:    "retrying_returns_not_replayable",
+			mutate:  func(task *domain.Task) { task.Status = domain.TaskStatusRetrying },
+			ep:      disabled,
+			wantErr: domain.ErrTaskNotReplayable,
+		},
+		{
+			name:    "succeeded_returns_not_replayable",
+			mutate:  func(task *domain.Task) { task.Status = domain.TaskStatusSucceeded },
+			ep:      disabled,
+			wantErr: domain.ErrTaskNotReplayable,
+		},
+		{
+			name:    "cancelled_returns_not_replayable",
+			mutate:  func(task *domain.Task) { task.Status = domain.TaskStatusCancelled },
+			ep:      disabled,
+			wantErr: domain.ErrTaskNotReplayable,
+		},
+		{
+			name:    "disabled_endpoint_rejected",
+			ep:      disabled,
+			wantErr: domain.ErrEndpointDisabled,
+		},
+		{
+			name:      "non_positive_default_window_rejected",
+			ep:        enabled,
+			window:    0,
+			wantErr:   domain.ErrValidation,
+			wantField: "default_window",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			task := newDeadLetter()
+			if tc.mutate != nil {
+				tc.mutate(&task)
+			}
+			statusBefore := task.Status
+			if tc.window == 0 && tc.wantField == "" {
+				tc.window = 2 * time.Hour
+			}
+
+			err := task.Replay(tc.ep, tc.window, now)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("expected %v, got %v", tc.wantErr, err)
+				}
+				if tc.wantField != "" {
+					var valErr domain.ValidationError
+					if !errors.As(err, &valErr) || valErr.Field != tc.wantField {
+						t.Fatalf("expected ValidationError on %q, got %v", tc.wantField, err)
+					}
+				}
+				if task.Status != statusBefore || task.Attempt != 3 || task.ReplayCount != 0 || task.NextRunAt.Equal(now) {
+					t.Fatalf("rejected replay must not mutate task, got %+v", task)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Replay failed: %v", err)
+			}
+
+			if task.Status != domain.TaskStatusPending || task.Attempt != 0 || task.ReplayCount != 1 {
+				t.Fatalf("unexpected replayed lifecycle fields: %+v", task)
+			}
+			if !task.NextRunAt.Equal(now) || !task.DeadlineAt.Equal(now.Add(tc.window)) || !task.UpdatedAt.Equal(now) {
+				t.Fatalf("unexpected replayed schedule: next_run_at=%v deadline_at=%v updated_at=%v", task.NextRunAt, task.DeadlineAt, task.UpdatedAt)
+			}
+			if task.LastError != "" || task.CompletedAt != nil {
+				t.Fatalf("expected last_error cleared and completed_at reset, got %+v", task)
+			}
+			if task.MaxAttempts != 6 || string(task.Payload) != `{"k":1}` || task.Headers["X-Trace-ID"] != "trace-9" || !task.CreatedAt.Equal(createdAt) {
+				t.Fatalf("replay must keep MaxAttempts/Payload/Headers/CreatedAt, got %+v", task)
+			}
+		})
+	}
+}
+
+func TestTask_ReplayedFirstRoundKeepsClockSkewTolerance(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	ep, err := domain.NewEndpoint(domain.NewEndpointParams{
+		Name:      "replay-skew",
+		TargetURL: "http://localhost:8081/webhook",
+	}, now)
+	if err != nil {
+		t.Fatalf("NewEndpoint failed: %v", err)
+	}
+
+	createdAt := now.Add(-5 * time.Hour)
+	completedAt := now.Add(-20 * time.Minute)
+	task := domain.Task{
+		ID:             uuid.New(),
+		EndpointID:     ep.ID,
+		IdempotencyKey: "replay-skew-1",
+		Payload:        []byte(`{"k":1}`),
+		Status:         domain.TaskStatusDeadLetter,
+		Attempt:        2,
+		MaxAttempts:    6,
+		NextRunAt:      completedAt,
+		DeadlineAt:     createdAt.Add(time.Hour),
+		LastError:      domain.DeadLetterReasonDeadlineExceeded,
+		CreatedAt:      createdAt,
+		UpdatedAt:      completedAt,
+		CompletedAt:    &completedAt,
+	}
+	if err := task.Replay(ep, 2*time.Hour, now); err != nil {
+		t.Fatalf("Replay failed: %v", err)
+	}
+
+	// 重放后首轮 PENDING：Worker 时钟比 NextRunAt 慢 500ms（容差内）仍应立即投递。
+	withinSkew, err := task.EvaluatePreDelivery(ep, now.Add(-500*time.Millisecond))
+	if err != nil || !withinSkew.ShouldDeliver {
+		t.Fatalf("expected replayed first round deliver within skew, got decision=%+v err=%v", withinSkew, err)
+	}
+
+	// 慢 1500ms 超出 1s 容差：判为 EarlyArrival 交回延迟池。
+	beyondSkew, err := task.EvaluatePreDelivery(ep, now.Add(-1500*time.Millisecond))
+	if err != nil || !beyondSkew.EarlyArrival {
+		t.Fatalf("expected EarlyArrival beyond 1s tolerance, got decision=%+v err=%v", beyondSkew, err)
+	}
+
+	// 重放后进入第 1 次 RETRYING：退避排期任务必须严格按 NextRunAt 放行，提前 500ms 即拦截。
+	retrying := task
+	retrying.Status = domain.TaskStatusRetrying
+	retrying.Attempt = 1
+	retrying.NextRunAt = now.Add(5 * time.Second)
+	retrying.UpdatedAt = now
+	strictRetry, err := retrying.EvaluatePreDelivery(ep, retrying.NextRunAt.Add(-500*time.Millisecond))
+	if err != nil || !strictRetry.EarlyArrival {
+		t.Fatalf("expected RETRYING strict scheduling, got decision=%+v err=%v", strictRetry, err)
+	}
+
+	// 对账把重放后任务的 NextRunAt 向后对齐（NextRunAt > UpdatedAt）：同样回到严格排期范畴。
+	aligned := task
+	aligned.NextRunAt = now.Add(time.Minute)
+	aligned.UpdatedAt = now
+	strictAligned, err := aligned.EvaluatePreDelivery(ep, aligned.NextRunAt.Add(-500*time.Millisecond))
+	if err != nil || !strictAligned.EarlyArrival {
+		t.Fatalf("expected reconciled alignment strict scheduling, got decision=%+v err=%v", strictAligned, err)
+	}
+}
