@@ -59,6 +59,9 @@ type ServerConfig struct {
 	DelayedBatchSize         int
 	DelayedLeaseTTL          time.Duration
 	SchedulerErrorBackoffCap time.Duration
+	ReconcileInterval        time.Duration
+	ReconcileGrace           time.Duration
+	ReconcileBatchSize       int
 	MaxPayloadBytes          int
 	ShutdownDrainTimeout     time.Duration
 }
@@ -121,6 +124,9 @@ func LoadServerConfig() (ServerConfig, error) {
 		DelayedBatchSize:         100,
 		DelayedLeaseTTL:          30 * time.Second,
 		SchedulerErrorBackoffCap: 5 * time.Second,
+		ReconcileInterval:        60 * time.Second,
+		ReconcileGrace:           60 * time.Second,
+		ReconcileBatchSize:       500,
 		MaxPayloadBytes:          1 << 20,
 		ShutdownDrainTimeout:     25 * time.Second,
 	}
@@ -163,6 +169,15 @@ func LoadServerConfig() (ServerConfig, error) {
 		return ServerConfig{}, err
 	}
 	if cfg.SchedulerErrorBackoffCap, err = envDuration("FERRY_SCHEDULER_ERROR_BACKOFF_CAP", cfg.SchedulerErrorBackoffCap); err != nil {
+		return ServerConfig{}, err
+	}
+	if cfg.ReconcileInterval, err = envDuration("FERRY_RECONCILE_INTERVAL", cfg.ReconcileInterval); err != nil {
+		return ServerConfig{}, err
+	}
+	if cfg.ReconcileGrace, err = envDuration("FERRY_RECONCILE_GRACE", cfg.ReconcileGrace); err != nil {
+		return ServerConfig{}, err
+	}
+	if cfg.ReconcileBatchSize, err = envInt("FERRY_RECONCILE_BATCH_SIZE", cfg.ReconcileBatchSize); err != nil {
 		return ServerConfig{}, err
 	}
 	if cfg.MaxPayloadBytes, err = envInt("FERRY_MAX_PAYLOAD_BYTES", cfg.MaxPayloadBytes); err != nil {
@@ -238,6 +253,15 @@ func (c ServerConfig) validate() error {
 	}
 	if c.SchedulerErrorBackoffCap <= 0 {
 		return fmt.Errorf("FERRY_SCHEDULER_ERROR_BACKOFF_CAP must be > 0")
+	}
+	if c.ReconcileInterval <= 0 {
+		return fmt.Errorf("FERRY_RECONCILE_INTERVAL must be > 0")
+	}
+	if c.ReconcileGrace <= 0 {
+		return fmt.Errorf("FERRY_RECONCILE_GRACE must be > 0")
+	}
+	if c.ReconcileBatchSize < 1 || c.ReconcileBatchSize > 1000 {
+		return fmt.Errorf("FERRY_RECONCILE_BATCH_SIZE must be between 1 and 1000")
 	}
 	if c.MaxPayloadBytes <= 0 {
 		return fmt.Errorf("FERRY_MAX_PAYLOAD_BYTES must be > 0")

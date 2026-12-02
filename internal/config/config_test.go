@@ -40,6 +40,15 @@ func TestLoadServerConfig_Defaults(t *testing.T) {
 	if cfg.SchedulerErrorBackoffCap != 5*time.Second {
 		t.Fatalf("expected SchedulerErrorBackoffCap = 5s, got %v", cfg.SchedulerErrorBackoffCap)
 	}
+	if cfg.ReconcileInterval != 60*time.Second {
+		t.Fatalf("expected ReconcileInterval = 60s, got %v", cfg.ReconcileInterval)
+	}
+	if cfg.ReconcileGrace != 60*time.Second {
+		t.Fatalf("expected ReconcileGrace = 60s, got %v", cfg.ReconcileGrace)
+	}
+	if cfg.ReconcileBatchSize != 500 {
+		t.Fatalf("expected ReconcileBatchSize = 500, got %d", cfg.ReconcileBatchSize)
+	}
 	if cfg.KafkaDeliveryTimeout != 10*time.Second {
 		t.Fatalf("expected KafkaDeliveryTimeout = 10s, got %v", cfg.KafkaDeliveryTimeout)
 	}
@@ -223,6 +232,54 @@ func TestLoadReceiverConfig_OverridesAndValidation(t *testing.T) {
 	t.Setenv("FERRY_RECEIVER_DEFAULT_STATUS", "999")
 	if _, err := config.LoadReceiverConfig(); err == nil {
 		t.Fatal("expected error for invalid FERRY_RECEIVER_DEFAULT_STATUS")
+	}
+}
+
+func TestLoadServerConfig_ReconcileOverridesAndValidationErrors(t *testing.T) {
+	t.Run("valid_overrides", func(t *testing.T) {
+		t.Setenv("FERRY_RECONCILE_INTERVAL", "30s")
+		t.Setenv("FERRY_RECONCILE_GRACE", "45s")
+		t.Setenv("FERRY_RECONCILE_BATCH_SIZE", "200")
+
+		cfg, err := config.LoadServerConfig()
+		if err != nil {
+			t.Fatalf("LoadServerConfig returned unexpected error: %v", err)
+		}
+		if cfg.ReconcileInterval != 30*time.Second || cfg.ReconcileGrace != 45*time.Second || cfg.ReconcileBatchSize != 200 {
+			t.Fatalf("unexpected reconcile config overrides: %+v", cfg)
+		}
+	})
+
+	t.Run("valid_batch_size_bounds", func(t *testing.T) {
+		t.Setenv("FERRY_RECONCILE_BATCH_SIZE", "1000")
+		if _, err := config.LoadServerConfig(); err != nil {
+			t.Fatalf("expected batch size 1000 accepted, got %v", err)
+		}
+	})
+
+	invalidCases := []struct {
+		name string
+		env  string
+		val  string
+	}{
+		{name: "zero_reconcile_interval", env: "FERRY_RECONCILE_INTERVAL", val: "0s"},
+		{name: "negative_reconcile_interval", env: "FERRY_RECONCILE_INTERVAL", val: "-1s"},
+		{name: "bad_reconcile_interval", env: "FERRY_RECONCILE_INTERVAL", val: "oops"},
+		{name: "zero_reconcile_grace", env: "FERRY_RECONCILE_GRACE", val: "0s"},
+		{name: "negative_reconcile_grace", env: "FERRY_RECONCILE_GRACE", val: "-2s"},
+		{name: "bad_reconcile_grace", env: "FERRY_RECONCILE_GRACE", val: "soon"},
+		{name: "zero_reconcile_batch_size", env: "FERRY_RECONCILE_BATCH_SIZE", val: "0"},
+		{name: "negative_reconcile_batch_size", env: "FERRY_RECONCILE_BATCH_SIZE", val: "-5"},
+		{name: "over_limit_reconcile_batch_size", env: "FERRY_RECONCILE_BATCH_SIZE", val: "1001"},
+		{name: "bad_reconcile_batch_size", env: "FERRY_RECONCILE_BATCH_SIZE", val: "many"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(tc.env, tc.val)
+			if _, err := config.LoadServerConfig(); err == nil {
+				t.Fatalf("expected validation error for %s=%q", tc.env, tc.val)
+			}
+		})
 	}
 }
 
