@@ -107,9 +107,12 @@
 [ Target Webhook / Internal HTTP Service ]                                       |
 (或内置混沌靶场 chaos-receiver :8081)                                            |
                                                                                  |
-* Reconciler 旁路协程 (每 60s): 游标循环扫完 next_run_at < now()-60s 的在途行     |
-  -> 查 Redis ZSCORE/LOCK -> 仍在 ZSet 则对齐 PG next_run_at；若已丢失则执行     |
-  ZADD NX ferry:delayed <now_ms> <id> 塞回延迟池交由 Forwarder 转发! ------------+
+* Reconciler 旁路协程 (默认每 60s，宽限 60s): 按 (next_run_at, id) 游标翻页     |
+  排空超期在途行 -> 管道探活 Redis ZSCORE / lease / LOCK: 仍在 ZSet 且排期晚于    |
+  PG 记录时，仅当无活跃 Schedule Lease、无 Execution Lock 且新时间仍在 Deadline   |
+  内才乐观条件更新向后对齐 PG next_run_at（不覆盖池中分数）；已丢失且无锁则用     |
+  原子脚本 ZADD NX ferry:delayed <redis_now_ms> <id> 补回延迟池（取消标记与活跃   |
+  锁均拦截写回，仅 NX 实际新增时清理孤儿租约）交由 Forwarder 转发! --------------+
 ```
 
 ### 3.3 有界回退与防空转证明（同时约束“环路频率”与“总存活时长”）
@@ -165,7 +168,7 @@
 
 ## 五、目标数据库表结构设计（PostgreSQL 16）
 
-全系统目标数据模型收敛为 **4 张核心表**（以下为完整目标架构契约；遵循 [docs/standards/database.md](./standards/database.md) 的调用方原则，4 张基础表、幂等唯一约束、`outbox` 索引与触发器已由 `migrations/0001_init.sql` 落地，`tasks_reconcile_idx` 与 `tasks_dlq_idx` 等部分索引随对应 Milestone 的生产查询按需增量迁移引入）：
+全系统目标数据模型收敛为 **4 张核心表**（以下为完整目标架构契约；遵循 [docs/standards/database.md](./standards/database.md) 的调用方原则，4 张基础表、幂等唯一约束、`outbox` 索引与触发器已由 `migrations/0001_init.sql` 落地，`tasks_reconcile_idx` 已由 `migrations/0002_add_tasks_reconcile_index.sql` 随 Reconciler 生产查询落地，`tasks_dlq_idx` 等其余部分索引随对应 Milestone 的生产查询按需增量迁移引入）：
 
 ```sql
 CREATE TABLE endpoints (
@@ -339,11 +342,11 @@ Ferry/
 ├── internal/
 │   ├── domain/                # 纯 Go 领域核（endpoint / task / delivery / backoff / errors）
 │   ├── api/                   # 控制面 REST API、错误脱敏与抢锁取消（含延迟池清理）
-│   ├── scheduler/             # 双通道 OutboxRelay（LISTEN/NOTIFY + 定时兜底）与 DelayedForwarder（30s 租约转发）
+│   ├── scheduler/             # 双通道 OutboxRelay（LISTEN/NOTIFY + 定时兜底）、DelayedForwarder（30s 租约转发）与 Reconciler（60s 对账自愈）
 │   ├── worker/                # Step A~E 投递执行、争用/早到延迟池保底回写与 SIGTERM 优雅停机排空
 │   ├── infra/                 # pg / redis / kafka / httpclient 出站适配器与真容器测试
 │   └── config/, logger/, metrics/
-├── migrations/                # Goose 初始迁移 0001_init.sql 与 embed.go
+├── migrations/                # Goose 迁移 embed.go、0001_init.sql 与 0002_add_tasks_reconcile_index.sql（tasks_reconcile_idx 部分索引）
 ├── tests/integration/         # 真实 PG + Kafka + Redis 端到端集成测试 (*_integration_test.go)
 ├── deploy/                    # docker-compose.yml（PostgreSQL 16 / Kafka 3.9 KRaft / Redis 7.4）
 ├── scripts/                   # check_adr.sh / check_scripts.sh 静态校验与 verify_m1.sh 多进程黑盒验收脚本

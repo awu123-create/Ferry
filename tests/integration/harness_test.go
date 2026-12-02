@@ -109,9 +109,10 @@ type flowHarness struct {
 	apiSrv   *httptest.Server
 	worker   *worker.Worker
 
-	relayRunner     *bgRunner
-	forwarderRunner *bgRunner
-	workerRunner    *bgRunner
+	relayRunner      *bgRunner
+	forwarderRunner  *bgRunner
+	workerRunner     *bgRunner
+	reconcilerRunner *bgRunner
 }
 
 func newFlowHarness(t *testing.T) *flowHarness {
@@ -210,6 +211,16 @@ func newFlowHarnessWithBackoff(t *testing.T, backoff domain.BackoffPolicy) *flow
 		t.Fatalf("NewDelayedForwarder failed: %v", err)
 	}
 
+	reconciler, err := scheduler.NewReconciler(log, pgStore, redisCli, scheduler.ReconcilerConfig{
+		Interval:        100 * time.Millisecond,
+		Grace:           50 * time.Millisecond,
+		BatchSize:       2,
+		ErrorBackoffCap: 500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewReconciler failed: %v", err)
+	}
+
 	sender := httpclient.NewSender(1024)
 	w, err := worker.NewWorker(log, reader, pgStore, pgStore, redisCli, redisCli, sender, worker.Config{
 		Concurrency:          8,
@@ -223,25 +234,41 @@ func newFlowHarnessWithBackoff(t *testing.T, backoff domain.BackoffPolicy) *flow
 	}
 
 	h := &flowHarness{
-		t:               t,
-		pgStore:         pgStore,
-		redisCli:        redisCli,
-		producer:        producer,
-		reader:          reader,
-		handler:         handler,
-		apiSrv:          apiSrv,
-		worker:          w,
-		relayRunner:     &bgRunner{t: t, name: "OutboxRelay", run: relay.Run, stopTimeout: 5 * time.Second},
-		forwarderRunner: &bgRunner{t: t, name: "DelayedForwarder", run: forwarder.Run, stopTimeout: 5 * time.Second},
-		workerRunner:    &bgRunner{t: t, name: "Worker", run: w.Run, stopTimeout: 12 * time.Second},
+		t:                t,
+		pgStore:          pgStore,
+		redisCli:         redisCli,
+		producer:         producer,
+		reader:           reader,
+		handler:          handler,
+		apiSrv:           apiSrv,
+		worker:           w,
+		relayRunner:      &bgRunner{t: t, name: "OutboxRelay", run: relay.Run, stopTimeout: 5 * time.Second},
+		forwarderRunner:  &bgRunner{t: t, name: "DelayedForwarder", run: forwarder.Run, stopTimeout: 5 * time.Second},
+		workerRunner:     &bgRunner{t: t, name: "Worker", run: w.Run, stopTimeout: 12 * time.Second},
+		reconcilerRunner: &bgRunner{t: t, name: "Reconciler", run: reconciler.Run, stopTimeout: 5 * time.Second},
 	}
 
 	t.Cleanup(func() {
 		h.workerRunner.stop()
+		h.reconcilerRunner.stop()
 		h.forwarderRunner.stop()
 		h.relayRunner.stop()
 	})
 	return h
+}
+
+// startReconciler 以测试自定义 ReconcilerConfig 构造并启动一个独立对账协程，
+// 注册 t.Cleanup 保证先于 harness 主清理链停止。
+func (h *flowHarness) startReconciler(cfg scheduler.ReconcilerConfig) *bgRunner {
+	h.t.Helper()
+	reconciler, err := scheduler.NewReconciler(zap.NewNop(), h.pgStore, h.redisCli, cfg)
+	if err != nil {
+		h.t.Fatalf("NewReconciler(custom cfg) failed: %v", err)
+	}
+	runner := &bgRunner{t: h.t, name: "Reconciler(custom)", run: reconciler.Run, stopTimeout: 5 * time.Second}
+	runner.start()
+	h.t.Cleanup(runner.stop)
+	return runner
 }
 
 func (h *flowHarness) doJSON(method, path string, body []byte, headers map[string]string) (int, []byte) {

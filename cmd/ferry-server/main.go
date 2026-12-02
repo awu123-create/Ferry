@@ -36,6 +36,8 @@ var (
 	_ scheduler.ReadyPublisher  = (*kafka.ReadyProducer)(nil)
 	_ scheduler.DelayedEnqueuer = (*redis.Client)(nil)
 	_ scheduler.DelayedQueue    = (*redis.Client)(nil)
+	_ scheduler.ReconcileStore  = (*pg.Store)(nil)
+	_ scheduler.ReconcileQueue  = (*redis.Client)(nil)
 )
 
 func main() {
@@ -159,6 +161,21 @@ func run(migrateOnly bool) error {
 		return err
 	}
 
+	reconciler, err := scheduler.NewReconciler(
+		log,
+		pgStore,
+		redisClient,
+		scheduler.ReconcilerConfig{
+			Interval:        cfg.ReconcileInterval,
+			Grace:           cfg.ReconcileGrace,
+			BatchSize:       cfg.ReconcileBatchSize,
+			ErrorBackoffCap: cfg.SchedulerErrorBackoffCap,
+		},
+	)
+	if err != nil {
+		return err
+	}
+
 	apiSrv := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           apiHandler,
@@ -197,6 +214,10 @@ func run(migrateOnly bool) error {
 
 	g.Go(func() error {
 		return forwarder.Run(groupCtx)
+	})
+
+	g.Go(func() error {
+		return reconciler.Run(groupCtx)
 	})
 
 	g.Go(func() error {
