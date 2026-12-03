@@ -74,6 +74,9 @@ jobs:
       - name: Run Milestone 1 black-box verification
         run: timeout 120 env SKIP_TESTS=1 make verify-m1
 
+      - name: Run Milestone 2 black-box verification
+        run: timeout 180 env SKIP_TESTS=1 make verify-m2
+
       - name: Tear down services
         if: always()
         run: docker compose -f deploy/docker-compose.yml down -v

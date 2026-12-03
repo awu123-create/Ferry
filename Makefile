@@ -1,6 +1,6 @@
 SHELL := /usr/bin/env bash
 
-.PHONY: setup-hooks fmt fmt-check check-adr check-scripts lint test test-integration build up down migrate verify-m1
+.PHONY: setup-hooks fmt fmt-check check-adr check-scripts lint test test-integration build up down migrate verify-m1 verify-m2
 
 GOLANGCI_LINT ?= golangci-lint
 SHELLCHECK ?= shellcheck
@@ -52,3 +52,6 @@ migrate:
 
 verify-m1:
 	./scripts/verify_m1.sh
+
+verify-m2:
+	./scripts/verify_m2.sh

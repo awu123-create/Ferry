@@ -42,7 +42,8 @@ make build                     # 编译 cmd/* 二进制至 .build/
 ```bash
 make up                        # 启动 PG、Kafka、Redis 并等待健康检查通过
 make test-integration          # go test -race -count=1 ./...
-make verify-m1                 # 多进程黑盒验收（刚跑完集成测试可传 SKIP_TESTS=1 make verify-m1）
+make verify-m1                 # Milestone 1 黑盒验收（刚跑完集成测试可传 SKIP_TESTS=1 make verify-m1）
+make verify-m2                 # Milestone 2 黑盒验收（定时投递、退避与 Retry-After 恢复、死信重放、FLUSHALL 对账自愈）
 make down                      # 停止容器（清卷使用 docker compose -f deploy/docker-compose.yml down -v）
 ```
 
@@ -72,6 +73,8 @@ make down                      # 停止容器（清卷使用 docker compose -f d
 | `FERRY_TEST_PG_DSN` | `postgres://ferry:ferry@localhost:5432/ferry?sslmode=disable` | 每条测试创建独立临时库 `ferry_<scope>_<pid>_<ts>` 并执行内嵌 Goose 迁移，`t.Cleanup` 运行 `DROP DATABASE ... WITH (FORCE)` 清理 |
 | `FERRY_TEST_REDIS_ADDR`、`FERRY_TEST_REDIS_UNIT_DB`、`FERRY_TEST_REDIS_DB`、`FERRY_TEST_REDIS_PASSWORD` | `localhost:6379`、`14`、`15`、空 | `internal/infra/redis` 固定使用 DB 14、`tests/integration` 固定使用 DB 15，避免多包并行冲突；任务级 Key 用新 UUIDv7 隔离，测全局共享 Key（如 `ferry:delayed`）前后清理本库 |
 | `FERRY_TEST_KAFKA_BROKERS` | `localhost:9092` | 每条测试创建随机 Topic（`ferry.test.ready.<short-id>` 或 `ferry.it.ready.<short-id>`）与独立消费组，`t.Cleanup` 用 `kadm.DeleteTopics` 删除 |
+
+`scripts/verify_m1.sh` 与 `scripts/verify_m2.sh` 同样不碰既有数据：每次运行动态选取本机空闲端口，在临时 PostgreSQL 库（`ferry_verify_m*_<ts>_<pid>`）上执行迁移，以独立临时 Redis 容器（`--save "" --appendonly no`，绝不读写默认 `ferry-redis` 容器数据）作为延迟池，并使用带运行标识的唯一 Kafka Topic 与消费组；脚本退出时按固定顺序停子进程、删 Topic、`DROP DATABASE ... WITH (FORCE)`、强制删除临时 Redis 容器。
 
 ## 项目级代码约定
 
