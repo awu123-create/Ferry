@@ -119,7 +119,12 @@ func run(migrateOnly bool) error {
 		pgStore,
 		redisClient,
 		redisClient,
-		[]api.ReadinessProbe{pgStore, producer, redisClient},
+		[]api.ReadinessCheck{
+			// 仅 PostgreSQL 是控制面不可降级的硬依赖；Kafka/Redis 断连时入口仍靠 Outbox 照常接单，只标 degraded 不触发摘流。
+			{Name: "postgres", Probe: pgStore, Critical: true},
+			{Name: "kafka", Probe: producer, Critical: false},
+			{Name: "redis", Probe: redisClient, Critical: false},
+		},
 		api.HandlerConfig{
 			DefaultMaxAttempts: cfg.DefaultMaxAttempts,
 			DefaultTaskWindow:  cfg.DefaultTaskWindow,
@@ -222,6 +227,7 @@ func run(migrateOnly bool) error {
 
 	g.Go(func() error {
 		<-groupCtx.Done()
+		apiHandler.MarkNotReady()
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownDrainTimeout)
 		defer cancelShutdown()
 

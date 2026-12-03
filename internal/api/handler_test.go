@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -22,7 +23,9 @@ import (
 func TestHandler_EndpointsLifecycleAndSecretRedaction(t *testing.T) {
 	ctx := t.Context()
 	store := &fakeEndpointStore{items: make(map[uuid.UUID]domain.Endpoint)}
-	h, err := api.NewHandler(zap.NewNop(), store, newFakeTaskStore(), newFakeLocker(), &fakeDelayedCanceller{}, []api.ReadinessProbe{&fakeProbe{}}, api.HandlerConfig{})
+	h, err := api.NewHandler(zap.NewNop(), store, newFakeTaskStore(), newFakeLocker(), &fakeDelayedCanceller{}, []api.ReadinessCheck{
+		{Name: "postgres", Probe: &fakeProbe{}, Critical: true},
+	}, api.HandlerConfig{})
 	if err != nil {
 		t.Fatalf("NewHandler failed: %v", err)
 	}
@@ -95,7 +98,9 @@ func TestHandler_ReadinessAndTaskCreateIdempotency(t *testing.T) {
 	}
 	epStore.items[ep.ID] = ep
 
-	h, err := api.NewHandler(zap.NewNop(), epStore, taskStore, locker, &fakeDelayedCanceller{}, []api.ReadinessProbe{&fakeProbe{err: errors.New("db down")}}, api.HandlerConfig{
+	h, err := api.NewHandler(zap.NewNop(), epStore, taskStore, locker, &fakeDelayedCanceller{}, []api.ReadinessCheck{
+		{Name: "postgres", Probe: &fakeProbe{err: errors.New("db down")}, Critical: true},
+	}, api.HandlerConfig{
 		Clock: func() time.Time { return fixedNow },
 	})
 	if err != nil {
@@ -563,4 +568,164 @@ func TestHandler_DefaultTaskParamsFallback(t *testing.T) {
 	if !created.DeadlineAt.Equal(wantDeadline) {
 		t.Fatalf("expected default deadline %v (now + 2h), got %v", wantDeadline, created.DeadlineAt)
 	}
+}
+
+func TestHandler_ReadinessTieredDegradationAndShutdownDrain(t *testing.T) {
+	newHandlerWithChecks := func(t *testing.T, checks []api.ReadinessCheck) *api.Handler {
+		t.Helper()
+		h, err := api.NewHandler(
+			zap.NewNop(),
+			&fakeEndpointStore{items: make(map[uuid.UUID]domain.Endpoint)},
+			newFakeTaskStore(),
+			newFakeLocker(),
+			&fakeDelayedCanceller{},
+			checks,
+			api.HandlerConfig{},
+		)
+		if err != nil {
+			t.Fatalf("NewHandler failed: %v", err)
+		}
+		return h
+	}
+
+	t.Run("all_healthy_returns_200_ready", func(t *testing.T) {
+		h := newHandlerWithChecks(t, []api.ReadinessCheck{
+			{Name: "postgres", Probe: &fakeProbe{}, Critical: true},
+			{Name: "kafka", Probe: &fakeProbe{}, Critical: false},
+			{Name: "redis", Probe: &fakeProbe{}, Critical: false},
+		})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var body readinessResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode readiness response: %v", err)
+		}
+		if body.Status != "ready" || body.Dependencies["postgres"] != "ok" || body.Dependencies["kafka"] != "ok" || body.Dependencies["redis"] != "ok" {
+			t.Fatalf("unexpected readiness body: %+v", body)
+		}
+	})
+
+	t.Run("optional_failure_returns_200_degraded", func(t *testing.T) {
+		h := newHandlerWithChecks(t, []api.ReadinessCheck{
+			{Name: "postgres", Probe: &fakeProbe{}, Critical: true},
+			{Name: "kafka", Probe: &fakeProbe{}, Critical: false},
+			{Name: "redis", Probe: &fakeProbe{err: errors.New("redis down")}, Critical: false},
+		})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK on optional dependency failure, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var body readinessResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode readiness response: %v", err)
+		}
+		if body.Status != "degraded" || body.Dependencies["postgres"] != "ok" || body.Dependencies["kafka"] != "ok" || body.Dependencies["redis"] != "down" {
+			t.Fatalf("unexpected degraded readiness body: %+v", body)
+		}
+	})
+
+	t.Run("optional_hang_does_not_starve_critical_probe", func(t *testing.T) {
+		// 可降级探针排在前面且一直阻塞到超时，仍不得饿死硬依赖 PG 探针（两者并发共享超时）。
+		hangingOptional := &fakeProbe{
+			onPing: func(ctx context.Context) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}
+		h := newHandlerWithChecks(t, []api.ReadinessCheck{
+			{Name: "redis", Probe: hangingOptional, Critical: false},
+			{Name: "postgres", Probe: &fakeProbe{}, Critical: true},
+		})
+		reqCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(reqCtx, http.MethodGet, "/readyz", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 degraded even when optional probe times out, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var body readinessResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode readiness response: %v", err)
+		}
+		if body.Status != "degraded" || body.Dependencies["postgres"] != "ok" || body.Dependencies["redis"] != "down" {
+			t.Fatalf("unexpected readiness body: %+v", body)
+		}
+	})
+
+	t.Run("critical_failure_returns_503_not_ready", func(t *testing.T) {
+		h := newHandlerWithChecks(t, []api.ReadinessCheck{
+			{Name: "postgres", Probe: &fakeProbe{err: errors.New("pg down")}, Critical: true},
+			{Name: "redis", Probe: &fakeProbe{}, Critical: false},
+		})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 Service Unavailable on critical probe failure, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var env errorEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("decode error envelope: %v", err)
+		}
+		if env.Error.Code != "NOT_READY" {
+			t.Fatalf("expected NOT_READY code, got %+v", env)
+		}
+	})
+
+	t.Run("mark_not_ready_returns_503_without_pinging_probes", func(t *testing.T) {
+		pgProbe := &fakeProbe{}
+		h := newHandlerWithChecks(t, []api.ReadinessCheck{
+			{Name: "postgres", Probe: pgProbe, Critical: true},
+		})
+		h.MarkNotReady()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 after MarkNotReady, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if pgProbe.pingCalled.Load() {
+			t.Fatal("expected MarkNotReady to short-circuit without calling probes")
+		}
+	})
+
+	t.Run("invalid_checks_rejected_in_constructor", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			checks []api.ReadinessCheck
+		}{
+			{
+				name:   "empty_name",
+				checks: []api.ReadinessCheck{{Name: "  ", Probe: &fakeProbe{}, Critical: true}},
+			},
+			{
+				name:   "nil_probe",
+				checks: []api.ReadinessCheck{{Name: "postgres", Probe: nil, Critical: true}},
+			},
+			{
+				name: "duplicate_name",
+				checks: []api.ReadinessCheck{
+					{Name: "postgres", Probe: &fakeProbe{}, Critical: true},
+					{Name: "postgres", Probe: &fakeProbe{}, Critical: false},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := api.NewHandler(
+					zap.NewNop(),
+					&fakeEndpointStore{items: make(map[uuid.UUID]domain.Endpoint)},
+					newFakeTaskStore(),
+					newFakeLocker(),
+					&fakeDelayedCanceller{},
+					tc.checks,
+					api.HandlerConfig{},
+				); err == nil {
+					t.Fatalf("expected NewHandler to reject %s", tc.name)
+				}
+			})
+		}
+	})
 }

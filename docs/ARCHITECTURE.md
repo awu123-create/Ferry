@@ -168,7 +168,7 @@
 
 ## 五、目标数据库表结构设计（PostgreSQL 16）
 
-全系统目标数据模型收敛为 **4 张核心表**（以下为完整目标架构契约；遵循 [docs/standards/database.md](./standards/database.md) 的调用方原则，4 张基础表、幂等唯一约束、`outbox` 索引与触发器已由 `migrations/0001_init.sql` 落地，`tasks_reconcile_idx` 已由 `migrations/0002_add_tasks_reconcile_index.sql` 随 Reconciler 生产查询落地，控制面任务列表与死信重放的 4 条列表索引与 2 条 `DEAD_LETTER` 部分索引已由 `migrations/0003_add_task_query_and_replay_indexes.sql` 随 `GET /v1/tasks` 与单条/批量重放生产查询落地）：
+全系统目标数据模型收敛为 **4 张核心表**（以下为完整目标架构契约；遵循 [docs/standards/database.md](./standards/database.md) 的调用方原则，4 张基础表、幂等唯一约束、`outbox` 索引与触发器已由 `migrations/0001_init.sql` 落地，`tasks_reconcile_idx` 已由 `migrations/0002_add_tasks_reconcile_index.sql` 随 Reconciler 生产查询落地，控制面任务列表与死信重放的 4 条列表索引与 2 条 `DEAD_LETTER` 部分索引已由 `migrations/0003_add_task_query_and_replay_indexes.sql` 随 `GET /v1/tasks` 与单条/批量重放生产查询落地，取消事务删发件箱所需的 `outbox_task_id_idx` 已由 `migrations/0004_add_outbox_task_id_index.sql` 落地）：
 
 ```sql
 CREATE TABLE endpoints (
@@ -264,6 +264,9 @@ CREATE TABLE outbox (
 -- 复合索引支撑立即通道 (deliver_at <= now()) 与延迟通道 (deliver_at > now() AND deliver_at > created_at) 独立无阻塞扫描
 CREATE INDEX outbox_deliver_idx ON outbox (deliver_at ASC, id ASC);
 
+-- 支撑 CancelTask 同事务按 task_id 删除待派发 outbox 行，避免延迟积压时退化为全表扫描
+CREATE INDEX outbox_task_id_idx ON outbox (task_id);
+
 -- Outbox 插入后自动触发 NOTIFY，避免业务层手写 pg_notify SQL
 CREATE OR REPLACE FUNCTION notify_ferry_outbox() RETURNS trigger AS $$
 BEGIN
@@ -286,7 +289,7 @@ CREATE TRIGGER outbox_notify_trg
 | 故障场景 | 破坏面与直接后果 | Ferry 逐跳自愈与保护机制 |
 | :--- | :--- | :--- |
 | **1. PG 写完任务与 Outbox，未推 Kafka 前 API/Relay 宕机** | 任务已返回 `202 Accepted`，但 Kafka `ferry.tasks.ready` 无消息 | `outbox` 行与 `tasks` 行在同一 PG 事务提交；任意存活或重启后的 `ferry-server` Relay 协程通过 `500ms` 兜底定时器执行 `FOR UPDATE SKIP LOCKED`（绑 `5s` 硬超时）捞起该记录推入 Kafka 并物理删除 `outbox` |
-| **2. Redis 不可用（分两阶段）** | ① **断连拒绝服务期间**：无法读/写熔断、限流、信号量与 `ferry:delayed`；<br>② **宕机重启内存清空后**：ZSet 倒计时任务全部蒸发 | ① **断连期间双通道隔离与 Fail-Safe**：入口 `POST /v1/tasks` 只依赖 PG 照常接单；Outbox 立即通道（`deliver_at <= now()`）完全不碰 Redis 照常直推 Kafka，延迟通道独立退避不堵队头；Worker 检测到连续 Redis 失败立即**暂停拉取 Kafka** 并让出 `/readyz`；<br>② **清空恢复后自愈**：`60s` PG Reconciler 游标循环扫完 `next_run_at < now()-60s` 且不在 Redis 中的在途任务，通过 `ZADD NX` 批量回灌延迟池恢复转发，做到**零丢单** |
+| **2. Redis 不可用（分两阶段）** | ① **断连拒绝服务期间**：无法读/写熔断、限流、信号量与 `ferry:delayed`；<br>② **宕机重启内存清空后**：ZSet 倒计时任务全部蒸发 | ① **断连期间双通道隔离与 Fail-Safe**：`ferry-server /readyz` 仅以 PG 与停机排空态作为 `503` 摘流硬条件（Kafka/Redis 断连保持 `200` 并返回 `status=degraded`），入口 `POST /v1/tasks` 只依赖 PG 照常接单；Outbox 立即通道（`deliver_at <= now()`）完全不碰 Redis 照常直推 Kafka，延迟通道独立退避不堵队头；Worker 检测到连续 Redis 失败立即**暂停拉取 Kafka** 并让出 `/readyz`；<br>② **清空恢复后自愈**：`60s` PG Reconciler 游标循环扫完 `next_run_at < now()-60s` 且不在 Redis 中的在途任务，通过 `ZADD NX` 批量回灌延迟池恢复转发，做到**零丢单** |
 | **3. 下游持续超时（10s）或 5xx 风暴** | 单慢接口占满全局 HTTP 协程或制造空转风暴（Noisy Neighbor） | 1. 前 `max_concurrency` 个在途请求触发超时，连续可重试失败达 `circuit_threshold`（默认 `30`）后 `ferry:cb:<ep>` 切为 `OPEN 30s`（收到 `429 Retry-After` 同样推迟 Endpoint 冷却窗口）；<br>2. 后续到达的同 Endpoint 任务在 `admit_endpoint.lua` 微秒级被拒，不增 `attempt`，按 `1/rate_limit_qps` 虚拟排号游标 `next_free_ms` 均匀摊开写回 `ferry:delayed`，既释放 Worker 协程又消除高频空转；<br>3. 冷却后放行 **1 个带过期保护**的 `HALF_OPEN` 试探请求，通则恢复 `CLOSED`，不通继续 `OPEN`；超 `max_attempts` 或 `deadline_at` 安全落入 `DEAD_LETTER`，恢复后经 `POST /v1/dlq/replay` 平滑重放 |
 | **4. Worker 收到 `SIGTERM` 优雅停机** | 在途 HTTP 请求被腰斩、已发完的 Offset 未提交、未发完的却先提交了 Offset | 1. 收到 `SIGTERM` 立即将 `/readyz` 置为 `503`（通知外部摘流）并停止从 Kafka `Poll` 新消息；<br>2. 等待 `WaitGroup` 排空所有正在执行 HTTP 请求的协程（设置 `25s` 优雅上限），让其完整写完 `task_attempts` 与 `tasks` 状态，调用 `CompleteDelivery` 归还并发槽位并核对持有人 token 释放执行锁；<br>3. 仅提交已完整处理的连续 Kafka Offset 后关闭连接退出；<br>4. 若超过 `25s` 仍未排空被迫退出，未提交 Offset 的消息在 Kafka Rebalance 后重发，且旧槽位将在 `timeout_ms + 5s` 自动过期释放 |
 | **5. Worker 执行中遭遇 `kill -9` / OOM 强杀** | 未能执行清理并发槽位与删锁逻辑，且重平衡消息可能撞上未过期旧锁 | `ferry:inflight:<ep>` 槽位与 `HALF_OPEN` 试探名额均携带到期时间戳自动失效回收；新 Worker 收到重平衡消息若遇旧 `Execution Lock` 尚未过期，先查 PG 排除终态，活跃态再通过原子 Lua 校验取消标记后在延迟池写入保底唤醒点（若池中仅剩 Forwarder 临时租约则覆盖并删掉租约记录）再确认 Offset，锁过期后立即无缝续接，**绝不死锁或漏单** |
@@ -363,7 +366,7 @@ Ferry/
 │   ├── worker/                # Step A~E 投递执行、争用/早到延迟池保底回写与 SIGTERM 优雅停机排空
 │   ├── infra/                 # pg / redis / kafka / httpclient 出站适配器与真容器测试（pg 含任务列表读取与 FOR UPDATE SKIP LOCKED 死信重放事务）
 │   └── config/, logger/, metrics/
-├── migrations/                # Goose 迁移 embed.go、0001_init.sql、0002_add_tasks_reconcile_index.sql 与 0003_add_task_query_and_replay_indexes.sql（列表索引与死信部分索引）
+├── migrations/                # Goose 迁移 embed.go、0001_init.sql、0002_add_tasks_reconcile_index.sql、0003_add_task_query_and_replay_indexes.sql 与 0004_add_outbox_task_id_index.sql
 ├── tests/integration/         # 真实 PG + Kafka + Redis 端到端集成测试 (*_integration_test.go)
 ├── deploy/                    # docker-compose.yml（PostgreSQL 16 / Kafka 3.9 KRaft / Redis 7.4）
 ├── scripts/                   # check_adr.sh / check_scripts.sh 静态校验与 verify_m1.sh / verify_m2.sh 多进程黑盒验收脚本

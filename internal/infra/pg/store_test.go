@@ -775,17 +775,17 @@ func TestStore_CancelTaskDeletesOutboxAndSerializesWithDelayedRelay(t *testing.T
 	}
 }
 
-// assertReconcileIndexExists 校验当前库中 tasks_reconcile_idx 部分索引是否存在。
-func assertReconcileIndexExists(t *testing.T, db *sql.DB) bool {
+// assertIndexExists 校验当前库中指定名称的索引是否存在。
+func assertIndexExists(t *testing.T, db *sql.DB, indexName string) bool {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	var count int
 	if err := db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM pg_indexes WHERE indexname = 'tasks_reconcile_idx'",
+		"SELECT COUNT(*) FROM pg_indexes WHERE indexname = $1", indexName,
 	).Scan(&count); err != nil {
-		t.Fatalf("query pg_indexes failed: %v", err)
+		t.Fatalf("query pg_indexes for %s failed: %v", indexName, err)
 	}
 	return count == 1
 }
@@ -808,19 +808,19 @@ func TestStore_ReconcileMigrationRoundtripAndPartialIndexPlan(t *testing.T) {
 		t.Fatalf("create goose provider: %v", err)
 	}
 
-	if !assertReconcileIndexExists(t, migDB) {
+	if !assertIndexExists(t, migDB, "tasks_reconcile_idx") {
 		t.Fatal("expected tasks_reconcile_idx present after initial Up")
 	}
 	if _, err := provider.DownTo(ctx, 0); err != nil {
 		t.Fatalf("goose DownTo(0) failed: %v", err)
 	}
-	if assertReconcileIndexExists(t, migDB) {
+	if assertIndexExists(t, migDB, "tasks_reconcile_idx") {
 		t.Fatal("expected tasks_reconcile_idx dropped after DownTo(0)")
 	}
 	if _, err := provider.Up(ctx); err != nil {
 		t.Fatalf("goose re-Up failed: %v", err)
 	}
-	if !assertReconcileIndexExists(t, migDB) {
+	if !assertIndexExists(t, migDB, "tasks_reconcile_idx") {
 		t.Fatal("expected tasks_reconcile_idx recreated after re-Up")
 	}
 
@@ -1128,5 +1128,103 @@ func TestStore_ReconcileCursorPaginationAndAlignmentCAS(t *testing.T) {
 	}, baseNow)
 	if err != nil || applied != 0 {
 		t.Fatalf("expected 0 aligned rows for non-later new value, got applied=%d err=%v", applied, err)
+	}
+}
+
+func TestStore_OutboxTaskIDIndexMigrationRoundtripAndDeletePlan(t *testing.T) {
+	env := setupIsolatedPG(t)
+	ctx := context.Background()
+
+	// 1. 迁移往返：验证 0004 的 outbox_task_id_idx 随 Up/DownTo(0)/Up 正确创建与清理。
+	migDB, err := sql.Open("pgx", env.dsn)
+	if err != nil {
+		t.Fatalf("open migration connection: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = migDB.Close()
+	})
+	provider, err := goose.NewProvider(goose.DialectPostgres, migDB, migrations.FS)
+	if err != nil {
+		t.Fatalf("create goose provider: %v", err)
+	}
+
+	if !assertIndexExists(t, migDB, "outbox_task_id_idx") {
+		t.Fatal("expected outbox_task_id_idx present after initial Up")
+	}
+	if _, err := provider.DownTo(ctx, 0); err != nil {
+		t.Fatalf("goose DownTo(0) failed: %v", err)
+	}
+	if assertIndexExists(t, migDB, "outbox_task_id_idx") {
+		t.Fatal("expected outbox_task_id_idx dropped after DownTo(0)")
+	}
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatalf("goose re-Up failed: %v", err)
+	}
+	if !assertIndexExists(t, migDB, "outbox_task_id_idx") {
+		t.Fatal("expected outbox_task_id_idx recreated after re-Up")
+	}
+
+	// 2. 模拟 Redis 断连导致的延迟 outbox 积压，验证 CancelTask 对应的 DELETE FROM outbox WHERE task_id = $1
+	//    在通用计划下命中 outbox_task_id_idx 而非全表扫描。
+	ep := mustCreateTestEndpoint(t, env.store, "outbox-cancel-plan")
+	seedCtx, cancelSeed := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelSeed()
+
+	if _, err := migDB.ExecContext(seedCtx, `
+		WITH seeded AS (
+			INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, status, next_run_at, deadline_at)
+			SELECT gen_random_uuid(), $1, 'ob-plan-' || g, '\x7b7d'::bytea, 'seed', 'PENDING', now() + interval '1 hour', now() + interval '3 hour'
+			FROM generate_series(1, 1500) g
+			RETURNING id, next_run_at
+		)
+		INSERT INTO outbox (task_id, deliver_at)
+		SELECT id, next_run_at FROM seeded
+	`, ep.ID); err != nil {
+		t.Fatalf("seed backlog outbox rows failed: %v", err)
+	}
+	if _, err := migDB.ExecContext(seedCtx, "ANALYZE outbox"); err != nil {
+		t.Fatalf("ANALYZE outbox failed: %v", err)
+	}
+
+	planCtx, cancelPlan := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelPlan()
+	planConn, err := migDB.Conn(planCtx)
+	if err != nil {
+		t.Fatalf("acquire dedicated plan connection: %v", err)
+	}
+	defer func() {
+		_ = planConn.Close()
+	}()
+	if _, err := planConn.ExecContext(planCtx, "SET plan_cache_mode = force_generic_plan"); err != nil {
+		t.Fatalf("set plan_cache_mode failed: %v", err)
+	}
+	if _, err := planConn.ExecContext(planCtx, `
+		PREPARE cancel_delete_outbox (uuid) AS
+		DELETE FROM outbox WHERE task_id = $1
+	`); err != nil {
+		t.Fatalf("PREPARE cancel_delete_outbox failed: %v", err)
+	}
+	rows, err := planConn.QueryContext(planCtx,
+		fmt.Sprintf("EXPLAIN (FORMAT text) EXECUTE cancel_delete_outbox('%s')", uuid.NewString()))
+	if err != nil {
+		t.Fatalf("EXPLAIN cancel_delete_outbox failed: %v", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+	var planLines []string
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			t.Fatalf("scan explain line failed: %v", err)
+		}
+		planLines = append(planLines, line)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate explain rows failed: %v", err)
+	}
+	joined := strings.Join(planLines, "\n")
+	if !strings.Contains(joined, "outbox_task_id_idx") {
+		t.Fatalf("generic plan missed outbox_task_id_idx:\n%s", joined)
 	}
 }
