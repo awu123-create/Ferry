@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -390,13 +391,24 @@ func (c *fakeDelayedCanceller) CancelDelayed(ctx context.Context, taskID uuid.UU
 	return c.cancelErr
 }
 
+type readinessResp struct {
+	Status       string            `json:"status"`
+	Dependencies map[string]string `json:"dependencies"`
+}
+
 type fakeProbe struct {
 	err             error
+	onPing          func(ctx context.Context) error
+	pingCalled      atomic.Bool
 	pingDeadline    time.Time
 	pingHasDeadline bool
 }
 
 func (p *fakeProbe) Ping(ctx context.Context) error {
+	p.pingCalled.Store(true)
 	p.pingDeadline, p.pingHasDeadline = ctx.Deadline()
+	if p.onPing != nil {
+		return p.onPing(ctx)
+	}
 	return p.err
 }

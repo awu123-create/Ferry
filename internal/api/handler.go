@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -27,6 +30,11 @@ type HandlerConfig struct {
 	Clock              func() time.Time
 }
 
+type readinessResponse struct {
+	Status       string            `json:"status"`
+	Dependencies map[string]string `json:"dependencies,omitempty"`
+}
+
 // Handler 通过标准库 net/http 暴露 Ferry 控制面 REST 接口与健康检查端点。
 type Handler struct {
 	log       *zap.Logger
@@ -34,7 +42,8 @@ type Handler struct {
 	tasks     TaskStore
 	locker    ExecutionLocker
 	delayed   DelayedCanceller
-	probes    []ReadinessProbe
+	checks    []ReadinessCheck
+	draining  atomic.Bool
 	cfg       HandlerConfig
 	mux       *http.ServeMux
 }
@@ -46,7 +55,7 @@ func NewHandler(
 	tasks TaskStore,
 	locker ExecutionLocker,
 	delayed DelayedCanceller,
-	probes []ReadinessProbe,
+	checks []ReadinessCheck,
 	cfg HandlerConfig,
 ) (*Handler, error) {
 	if endpoints == nil {
@@ -60,6 +69,26 @@ func NewHandler(
 	}
 	if delayed == nil {
 		return nil, fmt.Errorf("api handler requires a DelayedCanceller")
+	}
+	normalizedChecks := make([]ReadinessCheck, 0, len(checks))
+	seenChecks := make(map[string]struct{}, len(checks))
+	for _, check := range checks {
+		name := strings.TrimSpace(check.Name)
+		if name == "" {
+			return nil, fmt.Errorf("readiness check name must not be empty")
+		}
+		if check.Probe == nil {
+			return nil, fmt.Errorf("readiness check %q requires a non-nil Probe", name)
+		}
+		if _, dup := seenChecks[name]; dup {
+			return nil, fmt.Errorf("duplicate readiness check %q", name)
+		}
+		seenChecks[name] = struct{}{}
+		normalizedChecks = append(normalizedChecks, ReadinessCheck{
+			Name:     name,
+			Probe:    check.Probe,
+			Critical: check.Critical,
+		})
 	}
 	if log == nil {
 		log = zap.NewNop()
@@ -86,12 +115,17 @@ func NewHandler(
 		tasks:     tasks,
 		locker:    locker,
 		delayed:   delayed,
-		probes:    probes,
+		checks:    normalizedChecks,
 		cfg:       cfg,
 		mux:       http.NewServeMux(),
 	}
 	h.registerRoutes()
 	return h, nil
+}
+
+// MarkNotReady 标记控制面已进入停机排空阶段，使 /readyz 立即返回 503 通知外部摘流。
+func (h *Handler) MarkNotReady() {
+	h.draining.Store(true)
 }
 
 // ServeHTTP 将入站 HTTP 请求分发给已配置的 ServeMux。
@@ -137,18 +171,58 @@ func (h *Handler) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *Handler) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if h.draining.Load() {
+		writeErrorJSON(w, http.StatusServiceUnavailable, errCodeNotReady, errMsgNotReady)
+		return
+	}
+	if len(h.checks) == 0 {
+		writeJSON(w, http.StatusOK, readinessResponse{Status: "ready"})
+		return
+	}
+
+	// 并发探活所有依赖：防止可降级依赖（如 Redis/Kafka）挂死耗尽 2s 共享超时，误杀硬依赖（PG）导致整站 503。
 	ctx, cancel := context.WithTimeout(r.Context(), readinessTimeout)
 	defer cancel()
 
-	for _, probe := range h.probes {
-		if probe == nil {
+	errs := make([]error, len(h.checks))
+	var wg sync.WaitGroup
+	for i, check := range h.checks {
+		wg.Add(1)
+		go func(idx int, c ReadinessCheck) {
+			defer wg.Done()
+			errs[idx] = c.Probe.Ping(ctx)
+		}(i, check)
+	}
+	wg.Wait()
+
+	deps := make(map[string]string, len(h.checks))
+	criticalFailed := false
+	degraded := false
+	for i, check := range h.checks {
+		if errs[i] == nil {
+			deps[check.Name] = "ok"
 			continue
 		}
-		if err := probe.Ping(ctx); err != nil {
-			h.log.Warn("readiness probe failed", zap.Error(err))
-			writeErrorJSON(w, http.StatusServiceUnavailable, errCodeNotReady, errMsgNotReady)
-			return
+		deps[check.Name] = "down"
+		if check.Critical {
+			criticalFailed = true
+			h.log.Warn("critical readiness probe failed", zap.String("dependency", check.Name), zap.Error(errs[i]))
+		} else {
+			degraded = true
+			h.log.Warn("optional readiness probe degraded", zap.String("dependency", check.Name), zap.Error(errs[i]))
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+
+	if criticalFailed {
+		writeErrorJSON(w, http.StatusServiceUnavailable, errCodeNotReady, errMsgNotReady)
+		return
+	}
+	status := "ready"
+	if degraded {
+		status = "degraded"
+	}
+	writeJSON(w, http.StatusOK, readinessResponse{
+		Status:       status,
+		Dependencies: deps,
+	})
 }

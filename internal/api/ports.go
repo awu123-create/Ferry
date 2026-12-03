@@ -39,7 +39,15 @@ type DelayedCanceller interface {
 	CancelDelayed(ctx context.Context, taskID uuid.UUID, cancelMarkerTTL time.Duration) error
 }
 
-// ReadinessProbe 用于 /readyz 检查下游基础设施组件的就绪状态。
+// ReadinessProbe 用于 /readyz 检查下游基础设施组件的连通状态。
 type ReadinessProbe interface {
 	Ping(ctx context.Context) error
+}
+
+// ReadinessCheck 描述 /readyz 的单个具名依赖探针及其是否属于入口硬依赖。
+// Critical 为 true 时探针失败将使 /readyz 返回 503；为 false 时探针失败保持 200 并标记 degraded。
+type ReadinessCheck struct {
+	Name     string
+	Probe    ReadinessProbe
+	Critical bool
 }

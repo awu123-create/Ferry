@@ -67,7 +67,9 @@ func TestHandler_RequestTimeoutAndGatewayTimeoutMapping(t *testing.T) {
 
 	t.Run("probes_bypass_v1_5s_timeout", func(t *testing.T) {
 		probe := &fakeProbe{}
-		h, err := api.NewHandler(zap.NewNop(), &fakeEndpointStore{items: map[uuid.UUID]domain.Endpoint{}}, newFakeTaskStore(), newFakeLocker(), &fakeDelayedCanceller{}, []api.ReadinessProbe{probe}, api.HandlerConfig{})
+		h, err := api.NewHandler(zap.NewNop(), &fakeEndpointStore{items: map[uuid.UUID]domain.Endpoint{}}, newFakeTaskStore(), newFakeLocker(), &fakeDelayedCanceller{}, []api.ReadinessCheck{
+			{Name: "postgres", Probe: probe, Critical: true},
+		}, api.HandlerConfig{})
 		if err != nil {
 			t.Fatalf("NewHandler failed: %v", err)
 		}

@@ -177,7 +177,11 @@ func newFlowHarnessWithBackoff(t *testing.T, backoff domain.BackoffPolicy) *flow
 		pgStore,
 		redisCli,
 		redisCli,
-		[]api.ReadinessProbe{pgStore, producer, redisCli},
+		[]api.ReadinessCheck{
+			{Name: "postgres", Probe: pgStore, Critical: true},
+			{Name: "kafka", Probe: producer, Critical: false},
+			{Name: "redis", Probe: redisCli, Critical: false},
+		},
 		api.HandlerConfig{
 			DefaultMaxAttempts: config.DefaultMaxAttempts,
 			DefaultTaskWindow:  config.DefaultTaskWindow,
