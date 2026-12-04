@@ -729,3 +729,41 @@ func TestHandler_ReadinessTieredDegradationAndShutdownDrain(t *testing.T) {
 		}
 	})
 }
+
+func TestHandler_CreateTaskMissingPayloadShortCircuitsBeforeEndpointLookup(t *testing.T) {
+	ctx := t.Context()
+	h, err := api.NewHandler(
+		zap.NewNop(),
+		&fakeEndpointStore{items: make(map[uuid.UUID]domain.Endpoint)},
+		newFakeTaskStore(),
+		newFakeLocker(),
+		&fakeDelayedCanceller{},
+		nil,
+		api.HandlerConfig{},
+	)
+	if err != nil {
+		t.Fatalf("NewHandler failed: %v", err)
+	}
+
+	// 即使 endpoint_id 不存在，省略必填 payload 也必须在查库前直接返回 400 VALIDATION_ERROR。
+	req := httptest.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		"/v1/tasks",
+		strings.NewReader(`{"endpoint_id":"`+uuid.NewString()+`"}`),
+	)
+	req.Header.Set("Idempotency-Key", "missing-payload-1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	if env.Error.Code != "VALIDATION_ERROR" {
+		t.Fatalf("expected VALIDATION_ERROR before endpoint lookup, got %+v", env)
+	}
+}

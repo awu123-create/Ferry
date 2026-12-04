@@ -722,3 +722,81 @@ func TestTask_ReplayedFirstRoundKeepsClockSkewTolerance(t *testing.T) {
 		t.Fatalf("expected reconciled alignment strict scheduling, got decision=%+v err=%v", strictAligned, err)
 	}
 }
+
+func TestDeadLetterReplayFilter_Validate(t *testing.T) {
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	uuids := make([]uuid.UUID, domain.MaxDeadLetterReplayBatch+1)
+	for i := range uuids {
+		uuids[i] = uuid.New()
+	}
+
+	cases := []struct {
+		name      string
+		filter    domain.DeadLetterReplayFilter
+		wantErr   bool
+		wantField string
+	}{
+		{
+			name:   "empty_condition_filter_passes",
+			filter: domain.DeadLetterReplayFilter{},
+		},
+		{
+			name:   "task_ids_within_bounds_passes",
+			filter: domain.DeadLetterReplayFilter{TaskIDs: uuids[:1]},
+		},
+		{
+			name:   "task_ids_at_batch_cap_passes",
+			filter: domain.DeadLetterReplayFilter{TaskIDs: uuids[:domain.MaxDeadLetterReplayBatch]},
+		},
+		{
+			name:      "empty_task_ids_rejected",
+			filter:    domain.DeadLetterReplayFilter{TaskIDs: []uuid.UUID{}},
+			wantErr:   true,
+			wantField: "task_ids",
+		},
+		{
+			name:      "oversized_task_ids_rejected",
+			filter:    domain.DeadLetterReplayFilter{TaskIDs: uuids},
+			wantErr:   true,
+			wantField: "task_ids",
+		},
+		{
+			name:   "from_without_to_passes",
+			filter: domain.DeadLetterReplayFilter{From: ptrTime(now.Add(-time.Hour))},
+		},
+		{
+			name:   "to_without_from_passes",
+			filter: domain.DeadLetterReplayFilter{To: ptrTime(now)},
+		},
+		{
+			name:   "closed_from_to_interval_passes",
+			filter: domain.DeadLetterReplayFilter{From: ptrTime(now.Add(-time.Hour)), To: ptrTime(now)},
+		},
+		{
+			name:      "from_after_to_rejected",
+			filter:    domain.DeadLetterReplayFilter{From: ptrTime(now), To: ptrTime(now.Add(-time.Minute))},
+			wantErr:   true,
+			wantField: "from",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.filter.Validate()
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			var valErr domain.ValidationError
+			if !errors.As(err, &valErr) || valErr.Field != tc.wantField {
+				t.Fatalf("expected ValidationError on %q, got %v", tc.wantField, err)
+			}
+		})
+	}
+}
+
+func ptrTime(ts time.Time) *time.Time {
+	return &ts
+}

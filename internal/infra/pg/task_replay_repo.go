@@ -29,8 +29,8 @@ type skippedDisabledRow struct {
 // 领域校验通过后重置生命周期字段，并同事务登记立即到期的 Outbox 调度意图
 // （见 docs/adr/0005-state-machine-dlq-replay-and-observability-boundary.md）。
 func (s *Store) ReplayTask(ctx context.Context, taskID uuid.UUID, defaultWindow time.Duration, now time.Time) (domain.Task, error) {
-	if defaultWindow <= 0 {
-		return domain.Task{}, domain.NewValidationError("default_window", "must be > 0")
+	if _, err := domain.NewTaskReplayReset(defaultWindow, now); err != nil {
+		return domain.Task{}, err
 	}
 
 	var task domain.Task
@@ -99,21 +99,20 @@ func (s *Store) ReplayTask(ctx context.Context, taskID uuid.UUID, defaultWindow 
 // 状态过滤必须硬编码 'DEAD_LETTER' 字面量（参数化会在 PrepareStmt 通用计划下丢弃
 // tasks_dlq_* 部分索引，同 ListReconcileCandidates 的字面量约束）。
 // 本批 500 行在 UPDATE 迁移为 PENDING 后即被当前事务快照排除，截断探测无需加锁。
+// 勾选条数与 from/to 区间校验由入站 HTTP 边界统一执行（DeadLetterReplayFilter.Validate）。
 func (s *Store) ReplayDeadLetters(ctx context.Context, filter domain.DeadLetterReplayFilter, defaultWindow time.Duration, now time.Time) (domain.DeadLetterReplayResult, error) {
-	if defaultWindow <= 0 {
-		return domain.DeadLetterReplayResult{}, domain.NewValidationError("default_window", "must be > 0")
-	}
-	if filter.TaskIDs != nil && (len(filter.TaskIDs) == 0 || len(filter.TaskIDs) > domain.MaxDeadLetterReplayBatch) {
-		return domain.DeadLetterReplayResult{}, domain.NewValidationError("task_ids", fmt.Sprintf("must contain between 1 and %d task ids", domain.MaxDeadLetterReplayBatch))
+	// 生命周期重置计划与单条重放共享同一份领域规则，仓储层不手写状态字面量。
+	reset, err := domain.NewTaskReplayReset(defaultWindow, now)
+	if err != nil {
+		return domain.DeadLetterReplayResult{}, err
 	}
 
-	ts := now.UTC()
 	result := domain.DeadLetterReplayResult{
 		TaskIDs:                  []uuid.UUID{},
 		SkippedDisabledEndpoints: []domain.SkippedDisabledEndpoint{},
 	}
 
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if filter.EndpointID != nil {
 			if err := ensureEndpointReplayable(tx, *filter.EndpointID); err != nil {
 				return err
@@ -170,14 +169,14 @@ func (s *Store) ReplayDeadLetters(ctx context.Context, filter domain.DeadLetterR
 			res := tx.Model(&taskPO{}).
 				Where("id IN ? AND status = 'DEAD_LETTER'", lockedIDs).
 				Updates(map[string]any{
-					"status":       string(domain.TaskStatusPending),
-					"attempt":      0,
+					"status":       string(reset.Status),
+					"attempt":      reset.Attempt,
 					"replay_count": gorm.Expr("replay_count + 1"),
-					"next_run_at":  ts,
-					"deadline_at":  ts.Add(defaultWindow),
-					"last_error":   "",
-					"completed_at": nil,
-					"updated_at":   ts,
+					"next_run_at":  reset.NextRunAt,
+					"deadline_at":  reset.DeadlineAt,
+					"last_error":   reset.LastError,
+					"completed_at": reset.CompletedAt,
+					"updated_at":   reset.UpdatedAt,
 				})
 			if res.Error != nil {
 				return fmt.Errorf("replay dead letter batch: %w", res.Error)
@@ -185,7 +184,7 @@ func (s *Store) ReplayDeadLetters(ctx context.Context, filter domain.DeadLetterR
 
 			outboxes := make([]outboxPO, 0, len(lockedIDs))
 			for _, id := range lockedIDs {
-				outboxes = append(outboxes, outboxPO{TaskID: id, DeliverAt: ts, CreatedAt: ts})
+				outboxes = append(outboxes, outboxPO{TaskID: id, DeliverAt: reset.NextRunAt, CreatedAt: reset.UpdatedAt})
 			}
 			if err := tx.Create(&outboxes).Error; err != nil {
 				return fmt.Errorf("insert replay outbox batch: %w", err)

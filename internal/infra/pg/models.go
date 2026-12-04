@@ -1,7 +1,7 @@
 package pg
 
 import (
-	"fmt"
+	"maps"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,22 +31,22 @@ func (endpointPO) TableName() string {
 }
 
 type taskPO struct {
-	ID             uuid.UUID         `gorm:"column:id;type:uuid;primaryKey"`
-	EndpointID     uuid.UUID         `gorm:"column:endpoint_id;type:uuid;not null"`
-	IdempotencyKey string            `gorm:"column:idempotency_key;type:text;not null"`
-	Payload        []byte            `gorm:"column:payload;type:bytea;not null"`
-	PayloadSHA256  string            `gorm:"column:payload_sha256;type:text;not null"`
-	Headers        datatypes.JSONMap `gorm:"column:headers;type:jsonb;not null"`
-	Status         string            `gorm:"column:status;type:text;not null"`
-	Attempt        int               `gorm:"column:attempt;type:int;not null"`
-	MaxAttempts    int               `gorm:"column:max_attempts;type:int;not null"`
-	NextRunAt      time.Time         `gorm:"column:next_run_at;type:timestamptz;not null"`
-	DeadlineAt     time.Time         `gorm:"column:deadline_at;type:timestamptz;not null"`
-	LastError      string            `gorm:"column:last_error;type:text;not null"`
-	ReplayCount    int               `gorm:"column:replay_count;type:int;not null"`
-	CreatedAt      time.Time         `gorm:"column:created_at;type:timestamptz;not null"`
-	UpdatedAt      time.Time         `gorm:"column:updated_at;type:timestamptz;not null"`
-	CompletedAt    *time.Time        `gorm:"column:completed_at;type:timestamptz"`
+	ID             uuid.UUID                             `gorm:"column:id;type:uuid;primaryKey"`
+	EndpointID     uuid.UUID                             `gorm:"column:endpoint_id;type:uuid;not null"`
+	IdempotencyKey string                                `gorm:"column:idempotency_key;type:text;not null"`
+	Payload        []byte                                `gorm:"column:payload;type:bytea;not null"`
+	PayloadSHA256  string                                `gorm:"column:payload_sha256;type:text;not null"`
+	Headers        datatypes.JSONType[map[string]string] `gorm:"column:headers;type:jsonb;not null"`
+	Status         string                                `gorm:"column:status;type:text;not null"`
+	Attempt        int                                   `gorm:"column:attempt;type:int;not null"`
+	MaxAttempts    int                                   `gorm:"column:max_attempts;type:int;not null"`
+	NextRunAt      time.Time                             `gorm:"column:next_run_at;type:timestamptz;not null"`
+	DeadlineAt     time.Time                             `gorm:"column:deadline_at;type:timestamptz;not null"`
+	LastError      string                                `gorm:"column:last_error;type:text;not null"`
+	ReplayCount    int                                   `gorm:"column:replay_count;type:int;not null"`
+	CreatedAt      time.Time                             `gorm:"column:created_at;type:timestamptz;not null"`
+	UpdatedAt      time.Time                             `gorm:"column:updated_at;type:timestamptz;not null"`
+	CompletedAt    *time.Time                            `gorm:"column:completed_at;type:timestamptz"`
 }
 
 func (taskPO) TableName() string {
@@ -114,10 +114,10 @@ func toDomainEndpoint(po endpointPO) domain.Endpoint {
 }
 
 func toTaskPO(task domain.Task) taskPO {
-	headers := make(datatypes.JSONMap, len(task.Headers))
-	for k, v := range task.Headers {
-		headers[k] = v
-	}
+	// 拷贝为非-nil map：保证空或 nil headers 序列化为 '{}' 而非 'null'，
+	// 与列的 NOT NULL DEFAULT '{}'::jsonb 及幂等 headers 比对语义保持一致。
+	headers := make(map[string]string, len(task.Headers))
+	maps.Copy(headers, task.Headers)
 	var completedAt *time.Time
 	if task.CompletedAt != nil {
 		ts := task.CompletedAt.UTC()
@@ -129,7 +129,7 @@ func toTaskPO(task domain.Task) taskPO {
 		IdempotencyKey: task.IdempotencyKey,
 		Payload:        task.Payload,
 		PayloadSHA256:  task.PayloadSHA256,
-		Headers:        headers,
+		Headers:        datatypes.NewJSONType(headers),
 		Status:         string(task.Status),
 		Attempt:        task.Attempt,
 		MaxAttempts:    task.MaxAttempts,
@@ -148,16 +148,9 @@ func toDomainTask(po taskPO) (domain.Task, error) {
 	if err != nil {
 		return domain.Task{}, err
 	}
-	headers := make(map[string]string, len(po.Headers))
-	for k, v := range po.Headers {
-		if v == nil {
-			continue
-		}
-		if s, ok := v.(string); ok {
-			headers[k] = s
-		} else {
-			headers[k] = fmt.Sprint(v)
-		}
+	headers := po.Headers.Data()
+	if headers == nil {
+		headers = map[string]string{}
 	}
 	var completedAt *time.Time
 	if po.CompletedAt != nil {

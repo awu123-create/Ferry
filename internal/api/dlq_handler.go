@@ -1,7 +1,6 @@
 package api
 
 import (
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -50,8 +49,8 @@ func (h *Handler) handleReplayDeadLetters(w http.ResponseWriter, r *http.Request
 			writeErrorJSON(w, http.StatusBadRequest, errCodeValidation, "task_ids cannot be combined with endpoint_id, from or to")
 			return
 		}
-		if len(*req.TaskIDs) == 0 || len(*req.TaskIDs) > domain.MaxDeadLetterReplayBatch {
-			writeErrorJSON(w, http.StatusBadRequest, errCodeValidation, fmt.Sprintf("task_ids must contain between 1 and %d entries", domain.MaxDeadLetterReplayBatch))
+		if err := domain.ValidateDeadLetterReplayBatchSize(len(*req.TaskIDs)); err != nil {
+			h.writeDomainError(w, err)
 			return
 		}
 
@@ -82,10 +81,12 @@ func (h *Handler) handleReplayDeadLetters(w http.ResponseWriter, r *http.Request
 		}
 		filter.From = req.From
 		filter.To = req.To
-		if filter.From != nil && filter.To != nil && filter.From.After(*filter.To) {
-			writeErrorJSON(w, http.StatusBadRequest, errCodeValidation, "from must not be after to")
-			return
-		}
+	}
+
+	// 勾选条数与 from/to 区间等跨传输层不变量在边界统一走领域校验，仓储层不再重复检查。
+	if err := filter.Validate(); err != nil {
+		h.writeDomainError(w, err)
+		return
 	}
 
 	res, err := h.tasks.ReplayDeadLetters(r.Context(), filter, h.cfg.DefaultTaskWindow, h.now())
