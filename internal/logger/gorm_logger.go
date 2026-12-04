@@ -12,6 +12,10 @@ import (
 )
 
 // GormLogger 将 zap.Logger 适配为 GORM 日志接口，支持慢 SQL 告警与 task_id 透传。
+// 编译期断言同时实现 gormlogger.Interface 与 gorm.ParamsFilter，确保慢查询与错误日志仅记录参数化 SQL 模板。
+var _ gormlogger.Interface = (*GormLogger)(nil)
+var _ gorm.ParamsFilter = (*GormLogger)(nil)
+
 type GormLogger struct {
 	log           *zap.Logger
 	slowThreshold time.Duration
@@ -84,6 +88,12 @@ func (l *GormLogger) Trace(ctx context.Context, begin time.Time, fc func() (stri
 	case l.level >= gormlogger.Info:
 		l.log.Debug("sql query executed", fields...)
 	}
+}
+
+// ParamsFilter 过滤 SQL 绑定参数，确保慢查询与错误日志仅记录参数化 SQL 模板，
+// 绝不打印 signing_secret、原始载荷或敏感请求头明文。
+func (l *GormLogger) ParamsFilter(_ context.Context, sql string, _ ...any) (string, []any) {
+	return sql, nil
 }
 
 func contextFields(ctx context.Context) []zap.Field {
