@@ -8,8 +8,6 @@ import (
 	"go.uber.org/zap"
 )
 
-const defaultSchedulerErrorBackoff = 5 * time.Second
-
 type pollLoopConfig struct {
 	log          *zap.Logger
 	component    string

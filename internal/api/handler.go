@@ -15,10 +15,9 @@ import (
 )
 
 const (
-	defaultMaxPayloadBytes = 1 << 20
-	defaultCancelLockTTL   = 10 * time.Second
-	defaultRequestTimeout  = 5 * time.Second
-	readinessTimeout       = 2 * time.Second
+	defaultCancelLockTTL  = 10 * time.Second
+	defaultRequestTimeout = 5 * time.Second
+	readinessTimeout      = 2 * time.Second
 )
 
 // HandlerConfig 配置 HTTP API 的入站校验上限、默认任务参数与时钟来源。
@@ -100,7 +99,7 @@ func NewHandler(
 		cfg.DefaultTaskWindow = config.DefaultTaskWindow
 	}
 	if cfg.MaxPayloadBytes <= 0 {
-		cfg.MaxPayloadBytes = defaultMaxPayloadBytes
+		cfg.MaxPayloadBytes = config.DefaultMaxPayloadBytes
 	}
 	if cfg.CancelLockTTL <= 0 {
 		cfg.CancelLockTTL = defaultCancelLockTTL

@@ -12,13 +12,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/awu123-create/ferry/internal/config"
 	"github.com/awu123-create/ferry/internal/domain"
 )
 
 const (
-	defaultMaxSnippetBytes = 1024
-	maxDrainBytes          = 64 << 10
-	maxErrorMsgBytes       = 512
+	maxDrainBytes    = 64 << 10
+	maxErrorMsgBytes = 512
 )
 
 // Sender 使用调优后的连接池发起 HTTP POST 请求，支持原始字节 HMAC 签名与有界响应截断。
@@ -30,7 +30,7 @@ type Sender struct {
 // NewSender 构造带连接池调优参数的出站 HTTP 投递客户端。
 func NewSender(maxSnippetBytes int) *Sender {
 	if maxSnippetBytes <= 0 {
-		maxSnippetBytes = defaultMaxSnippetBytes
+		maxSnippetBytes = config.DefaultMaxResponseSnippetBytes
 	}
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,

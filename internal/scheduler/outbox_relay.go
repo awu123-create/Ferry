@@ -7,12 +7,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
-)
 
-const (
-	defaultOutboxBatchSize    = 100
-	defaultOutboxPollInterval = 500 * time.Millisecond
-	defaultOutboxBatchTimeout = 5 * time.Second
+	"github.com/awu123-create/ferry/internal/config"
 )
 
 // OutboxRelayConfig 配置双通道 OutboxRelay 的批量大小、定时轮询间隔、单批超时上限、失败退避上限和时钟来源。
@@ -54,16 +50,16 @@ func NewOutboxRelay(
 		log = zap.NewNop()
 	}
 	if cfg.BatchSize <= 0 {
-		cfg.BatchSize = defaultOutboxBatchSize
+		cfg.BatchSize = config.DefaultOutboxBatchSize
 	}
 	if cfg.PollInterval <= 0 {
-		cfg.PollInterval = defaultOutboxPollInterval
+		cfg.PollInterval = config.DefaultOutboxPollInterval
 	}
 	if cfg.BatchTimeout <= 0 {
-		cfg.BatchTimeout = defaultOutboxBatchTimeout
+		cfg.BatchTimeout = config.DefaultOutboxBatchTimeout
 	}
 	if cfg.ErrorBackoffCap <= 0 {
-		cfg.ErrorBackoffCap = defaultSchedulerErrorBackoff
+		cfg.ErrorBackoffCap = config.DefaultSchedulerErrorBackoffCap
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
