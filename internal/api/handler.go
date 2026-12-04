@@ -20,12 +20,13 @@ const (
 	readinessTimeout      = 2 * time.Second
 )
 
-// HandlerConfig 配置 HTTP API 的入站校验上限、默认任务参数与时钟来源。
+// HandlerConfig 配置 HTTP API 的入站校验上限、默认任务参数、请求截止时间与时钟来源。
 type HandlerConfig struct {
 	DefaultMaxAttempts int
 	DefaultTaskWindow  time.Duration
 	MaxPayloadBytes    int
 	CancelLockTTL      time.Duration
+	RequestTimeout     time.Duration
 	Clock              func() time.Time
 }
 
@@ -104,6 +105,9 @@ func NewHandler(
 	if cfg.CancelLockTTL <= 0 {
 		cfg.CancelLockTTL = defaultCancelLockTTL
 	}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = defaultRequestTimeout
+	}
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
@@ -154,7 +158,7 @@ func (h *Handler) registerRoutes() {
 	v1.HandleFunc("POST /v1/tasks/{id}/replay", h.handleReplayTask)
 	v1.HandleFunc("POST /v1/dlq/replay", h.handleReplayDeadLetters)
 
-	h.mux.Handle("/v1/", withRequestTimeout(v1, defaultRequestTimeout))
+	h.mux.Handle("/v1/", withRequestTimeout(v1, h.cfg.RequestTimeout))
 }
 
 func withRequestTimeout(next http.Handler, timeout time.Duration) http.Handler {

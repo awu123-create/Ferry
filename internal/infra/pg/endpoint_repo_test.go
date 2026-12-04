@@ -3,12 +3,19 @@ package pg_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/awu123-create/ferry/internal/domain"
+	"github.com/awu123-create/ferry/internal/infra/pg"
+	"github.com/awu123-create/ferry/internal/logger"
 )
 
 func TestStore_UpdateEndpointOptimisticLock(t *testing.T) {
@@ -57,5 +64,71 @@ func TestStore_UpdateEndpointOptimisticLock(t *testing.T) {
 	missing.ID = uuid.New()
 	if err := store.UpdateEndpoint(ctx, missing, time.Now().UTC()); !errors.Is(err, domain.ErrEndpointNotFound) {
 		t.Fatalf("expected ErrEndpointNotFound for missing endpoint, got %v", err)
+	}
+}
+
+// TestStore_GormLoggerParamsFilterRedactsSensitiveValues 在真实 PG 上验证 GormLogger.ParamsFilter：
+// 纳秒慢查询阈值下写入含敏感 signing_secret 的 Endpoint 与含 Authorization 自定义头的 Task，
+// 捕获到的慢 SQL 日志仅含参数化模板，不泄露任何敏感字段明文。
+func TestStore_GormLoggerParamsFilterRedactsSensitiveValues(t *testing.T) {
+	env := setupIsolatedPG(t)
+
+	core, logs := observer.New(zapcore.DebugLevel)
+	store, err := pg.Open(context.Background(), env.dsn, logger.NewGormLogger(zap.New(core), time.Nanosecond))
+	if err != nil {
+		t.Fatalf("open instrumented pg.Store failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = store.Close()
+	})
+	ctx := context.Background()
+
+	secret := "whsec_redact_canary_secret_99"
+	ep, err := domain.NewEndpoint(domain.NewEndpointParams{
+		Name:          "redact-probe",
+		TargetURL:     "http://localhost:8081/webhook",
+		SigningSecret: secret,
+	}, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("NewEndpoint failed: %v", err)
+	}
+	if err := store.CreateEndpoint(ctx, ep); err != nil {
+		t.Fatalf("CreateEndpoint failed: %v", err)
+	}
+
+	task, err := domain.NewTask(domain.NewTaskParams{
+		Endpoint:       ep,
+		IdempotencyKey: "redact-probe-1",
+		RawPayload:     []byte(`{"authorization":"top_secret_jwt_99"}`),
+		Headers: map[string]string{
+			"authorization":  "Bearer top_secret_jwt_99",
+			"x-canary-token": "whsec_redact_canary_secret_99",
+		},
+		MaxAttempts:   1,
+		DefaultWindow: time.Hour,
+		Now:           time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("NewTask failed: %v", err)
+	}
+	if _, err := store.CreateTaskIdempotent(ctx, task); err != nil {
+		t.Fatalf("CreateTaskIdempotent failed: %v", err)
+	}
+
+	slowLogs := logs.FilterMessage("slow sql query")
+	if slowLogs.Len() == 0 {
+		t.Fatal("expected at least one slow sql log entry")
+	}
+	for _, entry := range slowLogs.All() {
+		dump := fmt.Sprintf("%s %v", entry.Message, entry.ContextMap())
+		if strings.Contains(dump, secret) {
+			t.Fatalf("slow sql log leaked signing secret: %s", dump)
+		}
+		if strings.Contains(dump, "top_secret_jwt_99") {
+			t.Fatalf("slow sql log leaked sensitive header value: %s", dump)
+		}
+		if strings.Contains(dump, "whsec_redact_canary_secret_99") {
+			t.Fatalf("slow sql log leaked canary secret value: %s", dump)
+		}
 	}
 }

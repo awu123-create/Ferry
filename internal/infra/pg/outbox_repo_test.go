@@ -298,8 +298,8 @@ func TestStore_OutboxTaskIDIndexMigrationRoundtripAndDeletePlan(t *testing.T) {
 
 	if _, err := migDB.ExecContext(seedCtx, `
 		WITH seeded AS (
-			INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, status, next_run_at, deadline_at)
-			SELECT gen_random_uuid(), $1, 'ob-plan-' || g, '\x7b7d'::bytea, 'seed', 'PENDING', now() + interval '1 hour', now() + interval '3 hour'
+			INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, request_sha256, status, next_run_at, deadline_at)
+			SELECT gen_random_uuid(), $1, 'ob-plan-' || g, '\x7b7d'::bytea, 'seed', 'seed-req', 'PENDING', now() + interval '1 hour', now() + interval '3 hour'
 			FROM generate_series(1, 1500) g
 			RETURNING id, next_run_at
 		)

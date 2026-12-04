@@ -3,11 +3,13 @@ package domain
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"time"
 
@@ -86,6 +88,7 @@ type Task struct {
 	IdempotencyKey string
 	Payload        []byte
 	PayloadSHA256  string
+	RequestSHA256  string
 	Headers        map[string]string
 	Status         TaskStatus
 	Attempt        int
@@ -161,7 +164,7 @@ func NewTaskReplayReset(defaultWindow time.Duration, now time.Time) (TaskReplayR
 	if defaultWindow <= 0 {
 		return TaskReplayReset{}, NewValidationError("default_window", "must be > 0")
 	}
-	ts := now.UTC()
+	ts := now.UTC().Truncate(time.Microsecond)
 	return TaskReplayReset{
 		Status:     TaskStatusPending,
 		Attempt:    0,
@@ -226,11 +229,14 @@ type OutcomeTransition struct {
 //  1. 要求 params.Endpoint.Enabled == true（否则返回 ErrEndpointDisabled）。
 //  2. 要求去除首尾空白后的 IdempotencyKey 非空（否则返回 NewValidationError("idempotency_key", ...)）。
 //  3. 要求 len(RawPayload) > 0 且满足合法 JSON 语法，但严禁重新序列化（原样保留原始字节切片）。
-//  4. 若 params.DeliverAt 非空且晚于 params.Now + 30 天（闭区间），
+//  4. 自定义 Headers 键名统一规范化为 ASCII 小写，并拒绝大小写归并重名与 host、content-length、
+//     transfer-encoding 与 x-ferry-* 系统保留头。
+//  5. 若 params.DeliverAt 非空且晚于 params.Now + 30 天（闭区间），
 //     返回 NewValidationError("deliver_at", ...)；早于或等于 params.Now 按立即投递处理。
 //  5. 要求 MaxAttempts 位于 [1, 20]；NextRunAt 默认取 DeliverAt（或 Now），
 //     DeadlineAt 为 nil 时默认取 max(NextRunAt, Now) + DefaultWindow（非 nil 时校验同时晚于 NextRunAt 与 Now）。
 //  6. 为 Task.ID 生成 UUIDv7，通过 ComputePayloadSHA256(RawPayload) 计算 PayloadSHA256，
+//     通过 ComputeRequestSHA256 计算不含服务端 Now 的入站意图指纹 RequestSHA256，
 //     设置 Status = TaskStatusPending、Attempt = 0、ReplayCount = 0。
 func NewTask(params NewTaskParams) (Task, error) {
 	if !params.Endpoint.Enabled {
@@ -250,23 +256,27 @@ func NewTask(params NewTaskParams) (Task, error) {
 		return Task{}, NewValidationError("max_attempts", fmt.Sprintf("must be between %d and %d", MinTaskMaxAttempts, MaxTaskMaxAttempts))
 	}
 
-	if err := validateTaskHeaders(params.Headers); err != nil {
+	headers, err := normalizeTaskHeaders(params.Headers)
+	if err != nil {
 		return Task{}, err
 	}
 
-	now := params.Now.UTC()
+	// PG TIMESTAMPTZ 只有微秒精度：入参时间统一截断到微秒，消除内存纳秒时间落库往返后的亚微秒漂移。
+	now := params.Now.UTC().Truncate(time.Microsecond)
 	nextRunAt := now
+	var deliverAt *time.Time
 	if params.DeliverAt != nil {
-		deliverAt := params.DeliverAt.UTC()
+		truncated := params.DeliverAt.UTC().Truncate(time.Microsecond)
+		deliverAt = &truncated
 		if deliverAt.After(now.Add(maxFutureDeliveryWindow)) {
 			return Task{}, NewValidationError("deliver_at", "must be within 30 days from now")
 		}
-		nextRunAt = deliverAt
+		nextRunAt = *deliverAt
 	}
 
 	var deadlineAt time.Time
 	if params.DeadlineAt != nil {
-		deadlineAt = params.DeadlineAt.UTC()
+		deadlineAt = params.DeadlineAt.UTC().Truncate(time.Microsecond)
 		if !deadlineAt.After(nextRunAt) || !deadlineAt.After(now) {
 			return Task{}, NewValidationError("deadline_at", "must be after next_run_at and now")
 		}
@@ -286,15 +296,14 @@ func NewTask(params NewTaskParams) (Task, error) {
 		return Task{}, fmt.Errorf("generate task uuid: %w", err)
 	}
 
-	headers := make(map[string]string, len(params.Headers))
-	maps.Copy(headers, params.Headers)
-
+	payloadSHA256 := ComputePayloadSHA256(params.RawPayload)
 	task := Task{
 		ID:             id,
 		EndpointID:     params.Endpoint.ID,
 		IdempotencyKey: idempotencyKey,
 		Payload:        bytes.Clone(params.RawPayload),
-		PayloadSHA256:  ComputePayloadSHA256(params.RawPayload),
+		PayloadSHA256:  payloadSHA256,
+		RequestSHA256:  ComputeRequestSHA256(payloadSHA256, headers, params.MaxAttempts, deliverAt, params.DeadlineAt),
 		Headers:        headers,
 		Status:         TaskStatusPending,
 		Attempt:        0,
@@ -309,17 +318,18 @@ func NewTask(params NewTaskParams) (Task, error) {
 	return task, nil
 }
 
-// VerifyIdempotentReplay 校验重复提交的请求是否与已持久化 Task 的幂等快照一致。
+// VerifyIdempotentReplay 校验重复提交的请求是否与已持久化 Task 的入站意图一致。
 //
 // 契约要求（见 docs/adr/0004-endpoint-flow-control-and-three-layer-idempotency.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）：
-//   - 校验 EndpointID 与 IdempotencyKey 匹配，并同时比对 PayloadSHA256 与自定义 Headers。
-//   - 完全一致时返回 nil（调用方返回 200 OK 与原 Task）。
-//   - PayloadSHA256 或 Headers 不一致时返回 ErrIdempotencyConflict（调用方返回 409 Conflict）。
-func (t Task) VerifyIdempotentReplay(endpointID uuid.UUID, idempotencyKey, payloadSHA256 string, headers map[string]string) error {
-	if t.EndpointID != endpointID || t.IdempotencyKey != strings.TrimSpace(idempotencyKey) {
+//   - 先校验 EndpointID 与 IdempotencyKey 匹配；
+//   - 再比对 RequestSHA256 入站意图指纹：指纹覆盖原始载荷、小写规范化 Headers、max_attempts、
+//     deliver_at 与 deadline_at，且完全不含服务端 Now——原样重试（即使隔数秒）幂等返回 nil，
+//     混用立即与定时任务或修改任一入参则返回 ErrIdempotencyConflict（调用方返回 409 Conflict）。
+func (t Task) VerifyIdempotentReplay(candidate Task) error {
+	if t.EndpointID != candidate.EndpointID || t.IdempotencyKey != strings.TrimSpace(candidate.IdempotencyKey) {
 		return NewValidationError("idempotency_key", "does not match existing task")
 	}
-	if t.PayloadSHA256 != payloadSHA256 || !maps.Equal(t.Headers, headers) {
+	if t.RequestSHA256 == "" || t.RequestSHA256 != candidate.RequestSHA256 {
 		return ErrIdempotencyConflict
 	}
 	return nil
@@ -335,7 +345,7 @@ func (t Task) VerifyIdempotentReplay(endpointID uuid.UUID, idempotencyKey, paylo
 //   - 已超过 DeadlineAt：返回 DeadLetterCode = DeadLetterReasonDeadlineExceeded。
 //   - 其余情况返回 ShouldDeliver = true，放行投递。
 func (t Task) EvaluatePreDelivery(ep Endpoint, now time.Time) (PreDeliveryDecision, error) {
-	ts := now.UTC()
+	ts := now.UTC().Truncate(time.Microsecond)
 
 	switch {
 	case t.Status.IsTerminal():
@@ -390,7 +400,7 @@ func (t *Task) RecordOutcome(result DeliveryResult, backoff BackoffPolicy, now t
 		return OutcomeTransition{}, err
 	}
 
-	ts := now.UTC()
+	ts := now.UTC().Truncate(time.Microsecond)
 	t.Attempt++
 
 	transition := OutcomeTransition{
@@ -473,7 +483,7 @@ func (t *Task) Cancel(now time.Time) error {
 		return ErrTaskNotCancellable
 	}
 
-	ts := now.UTC()
+	ts := now.UTC().Truncate(time.Microsecond)
 	t.Status = TaskStatusCancelled
 	t.CompletedAt = &ts
 	t.UpdatedAt = ts
@@ -511,16 +521,69 @@ func ComputePayloadSHA256(rawPayload []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func validateTaskHeaders(headers map[string]string) error {
+// ComputeRequestSHA256 基于已计算的载荷摘要 payloadSHA256 生成不可变入站意图的小写十六进制 SHA-256 指纹：
+// 避免在 NewTask 热路径对大载荷重复跑第二遍全文 SHA-256；各段（载荷摘要、按键名字典序升序的小写规范化 Headers、
+// max_attempts、deliver_at 与 deadline_at）以 uint64 长度前缀写入（消除分隔符歧义），nil 时间写单字节 0、显式时间写 1 + 微秒时间戳。
+// 指纹完全不含服务端 Now，因此网络超时后隔数秒原样重试仍产生相同指纹，幂等返回 200 OK；
+// 而修改 payload、headers、max_attempts、deliver_at、deadline_at 任意一项均改变指纹。
+func ComputeRequestSHA256(payloadSHA256 string, canonicalHeaders map[string]string, maxAttempts int, deliverAt, deadlineAt *time.Time) string {
+	digest := sha256.New()
+	var lenBuf [8]byte
+	writeLenPrefixed := func(s string) {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(s)))
+		_, _ = digest.Write(lenBuf[:])
+		_, _ = digest.Write([]byte(s))
+	}
+
+	writeLenPrefixed(payloadSHA256)
+
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(canonicalHeaders)))
+	_, _ = digest.Write(lenBuf[:])
+	for _, name := range slices.Sorted(maps.Keys(canonicalHeaders)) {
+		writeLenPrefixed(name)
+		writeLenPrefixed(canonicalHeaders[name])
+	}
+
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(maxAttempts))
+	_, _ = digest.Write(lenBuf[:])
+
+	writeOptionalTime := func(ts *time.Time) {
+		if ts == nil {
+			_, _ = digest.Write([]byte{0})
+			return
+		}
+		_, _ = digest.Write([]byte{1})
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(ts.UTC().Truncate(time.Microsecond).UnixMicro()))
+		_, _ = digest.Write(lenBuf[:])
+	}
+	writeOptionalTime(deliverAt)
+	writeOptionalTime(deadlineAt)
+
+	return hex.EncodeToString(digest.Sum(nil))
+}
+
+// normalizeTaskHeaders 校验自定义请求头后统一转成 ASCII 小写键名：
+// 大小写归并后重名（如同时传入 "X-Trace" 与 "x-trace"）返回校验错误；
+// host、content-length、transfer-encoding 与 x-ferry-* 系统保留头直接拒绝。
+func normalizeTaskHeaders(headers map[string]string) (map[string]string, error) {
+	normalized := make(map[string]string, len(headers))
 	for name, val := range headers {
 		if !isValidHeaderName(name) {
-			return NewValidationError("headers", fmt.Sprintf("invalid header name %q", name))
+			return nil, NewValidationError("headers", fmt.Sprintf("invalid header name %q", name))
 		}
 		if !isValidHeaderValue(val) {
-			return NewValidationError("headers", fmt.Sprintf("invalid header value for %q", name))
+			return nil, NewValidationError("headers", fmt.Sprintf("invalid header value for %q", name))
 		}
+		canonical := strings.ToLower(name)
+		if _, dup := normalized[canonical]; dup {
+			return nil, NewValidationError("headers", fmt.Sprintf("duplicate header name %q", canonical))
+		}
+		if canonical == "host" || canonical == "content-length" || canonical == "transfer-encoding" || strings.HasPrefix(canonical, "x-ferry-") {
+			return nil, NewValidationError("headers", fmt.Sprintf("reserved header %q is not allowed", canonical))
+		}
+		normalized[canonical] = val
 	}
-	return nil
+	return normalized, nil
 }
 
 // isValidHeaderName 按 RFC 7230 field-name (tchar) 规范校验 HTTP Header 名称。

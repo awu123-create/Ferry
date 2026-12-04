@@ -82,5 +82,5 @@ make down                      # 停止容器（清卷使用 docker compose -f d
 
 - **模块边界与持久化映射**：四层包职责、消费方窄接口与仓储原子切口见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)；GORM 持久化结构体收敛于 `internal/infra/pg/models.go`，枚举列读取统一走 `domain.Parse*`；`uuid.UUID`（UUIDv7）与毫秒配置整数在既有接口与模型中直接传递。
 - **进程角色隔离**：组件专属依赖只在对应 `cmd/ferry-server` 或 `cmd/ferry-worker` 组装（例如 `internal/worker` 不引入 `net/http`，仅暴露 `Ready() bool` 供 `cmd/ferry-worker` 挂载 `/readyz`）。
-- **出站请求头保护**：所有出站 Webhook 投递经 `internal/infra/httpclient.Sender` 发送，自动过滤上游透传的 `Host` 与 `X-Ferry-*` 保留头。
-- **日志串联与项目敏感字段**：边界组件注入带采样的 `*zap.Logger`，错误字段统一使用 `zap.Error(err)`；所有处理已知 `task_id` 的 API 请求与投递执行链路通过 `logger.WithTaskID(ctx, taskID)` 绑定上下文，供边界日志与 GORM 慢 SQL 日志统一输出 `task_id`。受脱敏规则约束的项目具体字段包括 `signing_secret`、数据库 DSN、Redis 密码、`Authorization` 请求头与原始载荷。
+- **出站请求头保护**：入站 `domain.NewTask` 统一将自定义 `Headers` 键名规范化为 ASCII 小写，并直接拒绝 `host`、`content-length`、`transfer-encoding` 与 `x-ferry-*` 保留头及大小写归并后的重名键；出站 `internal/infra/httpclient.Sender` 无需再逐头过滤，系统强制头 `X-Ferry-Task-ID`、`X-Ferry-Attempt`、`X-Ferry-Timestamp` 与 `X-Ferry-Signature` 在出站侧统一覆盖设置。
+- **日志串联与项目敏感字段**：边界组件注入带采样的 `*zap.Logger`，错误字段统一使用 `zap.Error(err)`；所有处理已知 `task_id` 的 API 请求与投递执行链路通过 `logger.WithTaskID(ctx, taskID)` 绑定上下文，供边界日志与 GORM 慢 SQL 日志统一输出 `task_id`。`GormLogger` 实现 `gorm.ParamsFilter`，慢查询与错误日志仅记录参数化 SQL 模板、剥离全部绑定参数，防止泄露敏感字段。受脱敏规则约束的项目具体字段包括 `signing_secret`、数据库 DSN、Redis 密码、`Authorization` 请求头与原始载荷。

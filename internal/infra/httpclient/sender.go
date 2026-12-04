@@ -110,10 +110,9 @@ func (s *Sender) Send(ctx context.Context, req domain.DeliveryRequest) domain.De
 }
 
 func applyDeliveryHeaders(httpReq *http.Request, req domain.DeliveryRequest) {
+	// 自定义 Headers 已在 domain.NewTask 完成小写规范化并拒绝保留头；
+	// 出站侧不再重复过滤，系统强制头 X-Ferry-* 与缺省 Content-Type 统一在下方覆盖设置。
 	for k, v := range req.Headers {
-		if strings.EqualFold(k, "Host") || strings.HasPrefix(strings.ToLower(k), "x-ferry-") {
-			continue
-		}
 		httpReq.Header.Set(k, v)
 	}
 	if httpReq.Header.Get("Content-Type") == "" {

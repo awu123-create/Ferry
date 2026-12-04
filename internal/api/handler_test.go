@@ -98,10 +98,12 @@ func TestHandler_ReadinessAndTaskCreateIdempotency(t *testing.T) {
 	}
 	epStore.items[ep.ID] = ep
 
+	// 服务端时钟从 mutable 变量读取：幂等重试用例会推进 now，验证 request_sha256 指纹不含服务端 Now。
+	now := fixedNow
 	h, err := api.NewHandler(zap.NewNop(), epStore, taskStore, locker, &fakeDelayedCanceller{}, []api.ReadinessCheck{
 		{Name: "postgres", Probe: &fakeProbe{err: errors.New("db down")}, Critical: true},
 	}, api.HandlerConfig{
-		Clock: func() time.Time { return fixedNow },
+		Clock: func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatalf("NewHandler failed: %v", err)
@@ -190,7 +192,7 @@ func TestHandler_ReadinessAndTaskCreateIdempotency(t *testing.T) {
 		t.Fatalf("expected 400 for invalid header name, got %d: %s", badHdrRec.Code, badHdrRec.Body.String())
 	}
 
-	// 未来 30 天内的 deliver_at 返回 202 Accepted；相同 Idempotency-Key 变更 deliver_at 仍按载荷摘要与 Headers 幂等返回 200 OK。
+	// 未来 30 天内的 deliver_at 返回 202 Accepted。
 	future := fixedNow.Add(time.Hour).Format(time.RFC3339)
 	futureBody := []byte(`{"endpoint_id":"` + ep.ID.String() + `","payload":{"ok":1},"deliver_at":"` + future + `"}`)
 	futureReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/tasks", bytes.NewReader(futureBody))
@@ -205,25 +207,51 @@ func TestHandler_ReadinessAndTaskCreateIdempotency(t *testing.T) {
 		t.Fatalf("decode future task response: %v", err)
 	}
 
-	retryFuture := fixedNow.Add(2 * time.Hour).Format(time.RFC3339)
-	retryFutureBody := []byte(`{"endpoint_id":"` + ep.ID.String() + `","payload":{"ok":1},"deliver_at":"` + retryFuture + `"}`)
-	retryFutureReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/tasks", bytes.NewReader(retryFutureBody))
-	retryFutureReq.Header.Set("Idempotency-Key", "k-future")
-	retryFutureRec := httptest.NewRecorder()
-	h.ServeHTTP(retryFutureRec, retryFutureReq)
-	if retryFutureRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 OK on idempotent retry with different deliver_at, got %d: %s", retryFutureRec.Code, retryFutureRec.Body.String())
+	// 同 deliver_at 原样重试（即使推进服务端时钟 5 分钟）：request_sha256 入站意图指纹不含服务端 Now，幂等返回 200 OK。
+	now = fixedNow.Add(5 * time.Minute)
+	retrySameReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/tasks", bytes.NewReader(futureBody))
+	retrySameReq.Header.Set("Idempotency-Key", "k-future")
+	retrySameRec := httptest.NewRecorder()
+	h.ServeHTTP(retrySameRec, retrySameReq)
+	if retrySameRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on same deliver_at retry after clock advance, got %d: %s", retrySameRec.Code, retrySameRec.Body.String())
 	}
-	var retryFutureTask taskResp
-	if err := json.Unmarshal(retryFutureRec.Body.Bytes(), &retryFutureTask); err != nil {
-		t.Fatalf("decode idempotent retry future task: %v", err)
+	var retrySameTask taskResp
+	if err := json.Unmarshal(retrySameRec.Body.Bytes(), &retrySameTask); err != nil {
+		t.Fatalf("decode idempotent retry response: %v", err)
 	}
-	if retryFutureTask.ID != futureCreated.ID {
-		t.Fatalf("expected same task id %s on idempotent retry, got %s", futureCreated.ID, retryFutureTask.ID)
+	if retrySameTask.ID != futureCreated.ID {
+		t.Fatalf("expected same task id %s on idempotent retry, got %s", futureCreated.ID, retrySameTask.ID)
 	}
 
-	// 超过当前时间 +30 天的 deliver_at 返回 400 VALIDATION_ERROR。
-	tooFar := fixedNow.Add(30*24*time.Hour + time.Minute).Format(time.RFC3339)
+	// 相同 Idempotency-Key 修改 deliver_at、max_attempts 或 deadline_at 均返回 409 IDEMPOTENCY_CONFLICT。
+	deadlineAt := fixedNow.Add(90 * time.Minute).Format(time.RFC3339)
+	conflictBodies := map[string][]byte{
+		"deliver_at":   []byte(`{"endpoint_id":"` + ep.ID.String() + `","payload":{"ok":1},"deliver_at":"` + fixedNow.Add(2*time.Hour).Format(time.RFC3339) + `"}`),
+		"max_attempts": []byte(`{"endpoint_id":"` + ep.ID.String() + `","payload":{"ok":1},"deliver_at":"` + future + `","max_attempts":3}`),
+		"deadline_at":  []byte(`{"endpoint_id":"` + ep.ID.String() + `","payload":{"ok":1},"deliver_at":"` + future + `","deadline_at":"` + deadlineAt + `"}`),
+	}
+	for name, body := range conflictBodies {
+		t.Run("same_key_modified_"+name+"_conflicts", func(t *testing.T) {
+			conflictReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/tasks", bytes.NewReader(body))
+			conflictReq.Header.Set("Idempotency-Key", "k-future")
+			conflictRec := httptest.NewRecorder()
+			h.ServeHTTP(conflictRec, conflictReq)
+			if conflictRec.Code != http.StatusConflict {
+				t.Fatalf("expected 409 Conflict on modified %s, got %d: %s", name, conflictRec.Code, conflictRec.Body.String())
+			}
+			var env errorEnvelope
+			if err := json.Unmarshal(conflictRec.Body.Bytes(), &env); err != nil {
+				t.Fatalf("decode conflict envelope: %v", err)
+			}
+			if env.Error.Code != "IDEMPOTENCY_CONFLICT" {
+				t.Fatalf("expected IDEMPOTENCY_CONFLICT, got %+v", env)
+			}
+		})
+	}
+
+	// 超过当前时间 +30 天的 deliver_at 返回 400 VALIDATION_ERROR（以推进后的服务端时钟为基准）。
+	tooFar := now.Add(30*24*time.Hour + time.Minute).Format(time.RFC3339)
 	tooFarBody := []byte(`{"endpoint_id":"` + ep.ID.String() + `","payload":{"ok":1},"deliver_at":"` + tooFar + `"}`)
 	tooFarReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/tasks", bytes.NewReader(tooFarBody))
 	tooFarReq.Header.Set("Idempotency-Key", "k-too-far")

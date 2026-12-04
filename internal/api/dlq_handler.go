@@ -38,8 +38,7 @@ type replayDeadLettersResponse struct {
 // 空体或全空白体等价于 `{}`。
 func (h *Handler) handleReplayDeadLetters(w http.ResponseWriter, r *http.Request) {
 	var req replayDeadLettersRequest
-	if err := decodeOptionalJSONBody(w, r, maxReplayRequestBodyBytes, &req); err != nil {
-		writeErrorJSON(w, http.StatusBadRequest, errCodeInvalidJSON, err.Error())
+	if !h.decodeOptionalJSONBody(w, r, maxReplayRequestBodyBytes, &req) {
 		return
 	}
 
@@ -50,7 +49,7 @@ func (h *Handler) handleReplayDeadLetters(w http.ResponseWriter, r *http.Request
 			return
 		}
 		if err := domain.ValidateDeadLetterReplayBatchSize(len(*req.TaskIDs)); err != nil {
-			h.writeDomainError(w, err)
+			h.writeDomainError(w, r, err)
 			return
 		}
 
@@ -85,13 +84,13 @@ func (h *Handler) handleReplayDeadLetters(w http.ResponseWriter, r *http.Request
 
 	// 勾选条数与 from/to 区间等跨传输层不变量在边界统一走领域校验，仓储层不再重复检查。
 	if err := filter.Validate(); err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 
 	res, err := h.tasks.ReplayDeadLetters(r.Context(), filter, h.cfg.DefaultTaskWindow, h.now())
 	if err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 

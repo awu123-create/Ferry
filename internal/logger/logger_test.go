@@ -117,3 +117,20 @@ func TestGormLogger_InfoWarnErrorStructuredDetail(t *testing.T) {
 		}
 	}
 }
+
+func TestGormLogger_ParamsFilterStripsBindParams(t *testing.T) {
+	glog := logger.NewGormLogger(zap.NewNop(), time.Nanosecond)
+
+	// ParamsFilter 只保留参数化 SQL 模板：绑定参数一律剥离，绝不回传给 GORM 日志层。
+	// 真实 GORM 慢查询链路的端到端脱敏由 internal/infra/pg/endpoint_repo_test.go 的真库用例覆盖。
+	sql, vars := glog.ParamsFilter(context.Background(),
+		"INSERT INTO endpoints (signing_secret) VALUES ($1) RETURNING id",
+		"whsec_redact_canary_secret_99", "top_secret_jwt_99",
+	)
+	if sql != "INSERT INTO endpoints (signing_secret) VALUES ($1) RETURNING id" {
+		t.Fatalf("expected SQL template unchanged, got %q", sql)
+	}
+	if vars != nil {
+		t.Fatalf("expected nil bind params, got %v", vars)
+	}
+}

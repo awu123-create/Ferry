@@ -65,6 +65,13 @@ type UpdateEndpointParams struct {
 	Enabled          *bool
 }
 
+// IsEmpty 判断本次局部更新是否一个字段都没提供。
+func (p UpdateEndpointParams) IsEmpty() bool {
+	return p.Name == nil && p.TargetURL == nil && p.SigningSecret == nil &&
+		p.RateLimitQPS == nil && p.MaxConcurrency == nil && p.CircuitThreshold == nil &&
+		p.TimeoutMs == nil && p.Enabled == nil
+}
+
 // NewEndpoint 创建 Endpoint 聚合根并校验全部领域不变量。
 func NewEndpoint(params NewEndpointParams, now time.Time) (Endpoint, error) {
 	name := strings.TrimSpace(params.Name)
@@ -118,7 +125,7 @@ func NewEndpoint(params NewEndpointParams, now time.Time) (Endpoint, error) {
 		return Endpoint{}, fmt.Errorf("generate endpoint uuid: %w", err)
 	}
 
-	ts := now.UTC()
+	ts := now.UTC().Truncate(time.Microsecond)
 	return Endpoint{
 		ID:               id,
 		Name:             name,
@@ -135,7 +142,12 @@ func NewEndpoint(params NewEndpointParams, now time.Time) (Endpoint, error) {
 }
 
 // ApplyUpdate 先校验所有待修改字段，再原子性地应用到 Endpoint 上。
+// 空补丁（所有字段均未提供）直接拒绝，不推进 UpdatedAt 也不触发数据库 UPDATE。
 func (e *Endpoint) ApplyUpdate(params UpdateEndpointParams, now time.Time) error {
+	if params.IsEmpty() {
+		return NewValidationError("body", "at least one field must be provided")
+	}
+
 	next := *e
 
 	if params.Name != nil {
@@ -183,9 +195,10 @@ func (e *Endpoint) ApplyUpdate(params UpdateEndpointParams, now time.Time) error
 		next.Enabled = *params.Enabled
 	}
 
-	ts := now.UTC()
+	// PG TIMESTAMPTZ 只有微秒精度：统一截断到微秒，消除内存纳秒时间落库往返后的亚微秒漂移。
+	ts := now.UTC().Truncate(time.Microsecond)
 	if !ts.After(e.UpdatedAt) {
-		ts = e.UpdatedAt.Add(time.Microsecond)
+		ts = e.UpdatedAt.Truncate(time.Microsecond).Add(time.Microsecond)
 	}
 	next.UpdatedAt = ts
 	*e = next

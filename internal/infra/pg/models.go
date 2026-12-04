@@ -36,6 +36,7 @@ type taskPO struct {
 	IdempotencyKey string                                `gorm:"column:idempotency_key;type:text;not null"`
 	Payload        []byte                                `gorm:"column:payload;type:bytea;not null"`
 	PayloadSHA256  string                                `gorm:"column:payload_sha256;type:text;not null"`
+	RequestSHA256  string                                `gorm:"column:request_sha256;type:text;not null"`
 	Headers        datatypes.JSONType[map[string]string] `gorm:"column:headers;type:jsonb;not null"`
 	Status         string                                `gorm:"column:status;type:text;not null"`
 	Attempt        int                                   `gorm:"column:attempt;type:int;not null"`
@@ -129,6 +130,7 @@ func toTaskPO(task domain.Task) taskPO {
 		IdempotencyKey: task.IdempotencyKey,
 		Payload:        task.Payload,
 		PayloadSHA256:  task.PayloadSHA256,
+		RequestSHA256:  task.RequestSHA256,
 		Headers:        datatypes.NewJSONType(headers),
 		Status:         string(task.Status),
 		Attempt:        task.Attempt,
@@ -163,6 +165,7 @@ func toDomainTask(po taskPO) (domain.Task, error) {
 		IdempotencyKey: po.IdempotencyKey,
 		Payload:        po.Payload,
 		PayloadSHA256:  po.PayloadSHA256,
+		RequestSHA256:  po.RequestSHA256,
 		Headers:        headers,
 		Status:         status,
 		Attempt:        po.Attempt,

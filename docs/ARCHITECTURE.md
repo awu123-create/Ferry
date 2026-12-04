@@ -51,6 +51,7 @@
 |                         (/v1/* 统一 5s 请求超时；依赖超时返回 504)               |
 |                                                                                 |
 |  1. 校验 Endpoint 启用状态、合法 JSON 与 deliver_at <= now+30d，保真计算 sha256  |
+|     与不含服务端 Now 的入站意图指纹 request_sha256，自定义 Headers 小写规范化      |
 |  2. PG 单事务原子写入 (deadline_at 默认 max(next_run_at, now) + 2h):             |
 |     - tasks (UNIQUE(endpoint_id, idempotency_key), payload=BYTEA, status=PENDING)|
 |     - outbox (task_id, deliver_at)                                              |
@@ -168,7 +169,7 @@
 
 ## 五、目标数据库表结构设计（PostgreSQL 16）
 
-全系统目标数据模型收敛为 **4 张核心表**（以下为完整目标架构契约；遵循 [docs/standards/database.md](./standards/database.md) 的调用方原则，4 张基础表、幂等唯一约束、`outbox` 索引与触发器已由 `migrations/0001_init.sql` 落地，`tasks_reconcile_idx` 已由 `migrations/0002_add_tasks_reconcile_index.sql` 随 Reconciler 生产查询落地，控制面任务列表与死信重放的 4 条列表索引与 2 条 `DEAD_LETTER` 部分索引已由 `migrations/0003_add_task_query_and_replay_indexes.sql` 随 `GET /v1/tasks` 与单条/批量重放生产查询落地，取消事务删发件箱所需的 `outbox_task_id_idx` 已由 `migrations/0004_add_outbox_task_id_index.sql` 落地）：
+全系统目标数据模型收敛为 **4 张核心表**（以下为完整目标架构契约；遵循 [docs/standards/database.md](./standards/database.md) 的调用方原则，4 张基础表、幂等唯一约束、`outbox` 索引与触发器已由 `migrations/0001_init.sql` 落地，`tasks_reconcile_idx` 已由 `migrations/0002_add_tasks_reconcile_index.sql` 随 Reconciler 生产查询落地，控制面任务列表与死信重放的 4 条列表索引与 2 条 `DEAD_LETTER` 部分索引已由 `migrations/0003_add_task_query_and_replay_indexes.sql` 随 `GET /v1/tasks` 与单条/批量重放生产查询落地，取消事务删发件箱所需的 `outbox_task_id_idx` 已由 `migrations/0004_add_outbox_task_id_index.sql` 落地，全生命周期入站意图指纹列 `request_sha256` 及其非空 CHECK 约束与存量回填已由 `migrations/0005_add_task_request_sha256.sql` 落地）：
 
 ```sql
 CREATE TABLE endpoints (
@@ -191,6 +192,7 @@ CREATE TABLE tasks (
     idempotency_key TEXT NOT NULL,
     payload         BYTEA NOT NULL, -- 原样保存经合法性校验的原始 JSON 字节，保证哈希与签名 100% 保真
     payload_sha256  TEXT NOT NULL,
+    request_sha256  TEXT NOT NULL CHECK (request_sha256 <> ''), -- 入站意图指纹：覆盖原始载荷、小写规范化 Headers、max_attempts、deliver_at 与 deadline_at，不含服务端时钟
     headers         JSONB NOT NULL DEFAULT '{}'::jsonb,
     status          TEXT NOT NULL CHECK (status IN (
                         'PENDING', 'RETRYING',
@@ -320,7 +322,7 @@ CREATE TRIGGER outbox_notify_trg
 | **HTTP 路由与投递** | **标准库 `net/http`**（Go 1.22+ 增强 `ServeMux` + 定制 `http.Transport`） | 零 Web 框架承载 REST API，`/v1/*` 统一 `5s` 请求超时且依赖超时返回 `504 GATEWAY_TIMEOUT`（区别于未知错误 `500 INTERNAL_ERROR`）；出站定制连接池（`MaxIdleConns: 1000`、`MaxIdleConnsPerHost: 64`）与 `io.LimitReader` 防大响应体 OOM |
 | **Kafka 客户端** | **`twmb/franz-go`**（含 `pkg/kadm`） | 纯 Go 零 CGO，默认开启幂等生产者并通过 `kgo.RecordDeliveryTimeout`（`FERRY_KAFKA_DELIVERY_TIMEOUT`，默认 `10s`，启动期校验 `>= FERRY_OUTBOX_BATCH_TIMEOUT`）限制生产缓冲过期上限；支持 `CooperativeSticky` 重平衡与分区级 `PauseFetchPartitions` 背压 |
 | **Redis 客户端** | **`redis/go-redis/v9`** | 驱动 `ferry:delayed` ZSet、`ferry:delayed:lease` Hash、`ferry:delayed:cancelled:<id>` 取消标记、短锁与 `redis.NewScript`（自动 `EVALSHA` / `NOSCRIPT` 重载） |
-| **结构化日志** | **`go.uber.org/zap`** | JSON 格式输出；启用 `zapcore.NewSamplerWithOptions` 防下游雪崩刷爆磁盘 I/O，并实现 GORM `logger.Interface` 接管慢 SQL 阈值告警与 `task_id` 透传 |
+| **结构化日志** | **`go.uber.org/zap`** | JSON 格式输出；启用 `zapcore.NewSamplerWithOptions` 防下游雪崩刷爆磁盘 I/O，并实现 GORM `logger.Interface` 接管慢 SQL 阈值告警与 `task_id` 透传，`GormLogger` 另实现 `gorm.ParamsFilter` 剥离 SQL 绑定参数，慢查询与错误日志仅记录参数化模板 |
 | **配置、组装与指标** | **纯环境变量结构体 + `main.go` 显式组装 + `prometheus/client_golang`** | 12-Factor 强类型环境变量解析（零 `viper`/`fx`），优雅停机逆序显式可控，独立暴露 `/metrics` |
 | **本地容器栈** | `postgres:16-alpine` + `apache/kafka:3.9.0` (KRaft) + `redis:7.4-alpine` (`--maxmemory-policy noeviction`) + `prom/prometheus` + `grafana/grafana` | Docker Compose 一键编排，无 ZooKeeper |
 
@@ -366,7 +368,7 @@ Ferry/
 │   ├── worker/                # Step A~E 投递执行、争用/早到延迟池保底回写与 SIGTERM 优雅停机排空
 │   ├── infra/                 # pg / redis / kafka / httpclient 出站适配器与真容器测试（pg 含任务列表读取与 FOR UPDATE SKIP LOCKED 死信重放事务）
 │   └── config/, logger/, metrics/
-├── migrations/                # Goose 迁移 embed.go、0001_init.sql、0002_add_tasks_reconcile_index.sql、0003_add_task_query_and_replay_indexes.sql 与 0004_add_outbox_task_id_index.sql
+├── migrations/                # Goose 迁移 embed.go、0001_init.sql、0002_add_tasks_reconcile_index.sql、0003_add_task_query_and_replay_indexes.sql、0004_add_outbox_task_id_index.sql 与 0005_add_task_request_sha256.sql
 ├── tests/integration/         # 真实 PG + Kafka + Redis 端到端集成测试 (*_integration_test.go)
 ├── deploy/                    # docker-compose.yml（PostgreSQL 16 / Kafka 3.9 KRaft / Redis 7.4）
 ├── scripts/                   # check_adr.sh / check_scripts.sh 静态校验与 verify_m1.sh / verify_m2.sh 多进程黑盒验收脚本
