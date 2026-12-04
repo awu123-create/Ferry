@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	goredis "github.com/redis/go-redis/v9"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.uber.org/zap"
@@ -103,6 +104,9 @@ type flowHarness struct {
 	t        *testing.T
 	pgStore  *pg.Store
 	redisCli *redis.Client
+	// rawRedis 是测试专用的裸 go-redis 连接（同一地址、密码与 DB 15），
+	// 供用例直接读改延迟池、租约与服务器时钟；生产适配器不再暴露底层客户端。
+	rawRedis *goredis.Client
 	producer *kafka.ReadyProducer
 	reader   *kafka.ReadyReader
 	handler  *api.Handler
@@ -133,14 +137,31 @@ func newFlowHarnessWithBackoff(t *testing.T, backoff domain.BackoffPolicy) *flow
 	pgStore, cleanupPG := openIsolatedPG(t, ctx)
 	t.Cleanup(cleanupPG)
 
-	redisCli := openIntegrationRedis(t, ctx)
+	redisAddr, redisPassword, redisDB := resolveIntegrationRedisEnv(t)
+	redisCli, err := redis.New(ctx, redisAddr, redisPassword, redisDB)
+	if err != nil {
+		t.Fatalf("connect test redis %s db=%d (run `make up` first): %v", redisAddr, redisDB, err)
+	}
+
+	// 测试专用裸 go-redis 连接：与生产适配器同地址同库，仅供用例直连读改底层键。
+	rawRedis := goredis.NewClient(&goredis.Options{
+		Addr:     redisAddr,
+		Password: redisPassword,
+		DB:       redisDB,
+	})
+	if err := rawRedis.Ping(ctx).Err(); err != nil {
+		_ = redisCli.Close()
+		_ = rawRedis.Close()
+		t.Fatalf("ping test raw redis %s db=%d: %v", redisAddr, redisDB, err)
+	}
 	t.Cleanup(func() {
 		flushCtx, cancelFlush := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = redisCli.Raw().FlushDB(flushCtx).Err()
+		_ = rawRedis.FlushDB(flushCtx).Err()
 		cancelFlush()
 		_ = redisCli.Close()
+		_ = rawRedis.Close()
 	})
-	if err := redisCli.Raw().FlushDB(ctx).Err(); err != nil {
+	if err := rawRedis.FlushDB(ctx).Err(); err != nil {
 		t.Fatalf("flush integration redis db failed: %v", err)
 	}
 
@@ -241,6 +262,7 @@ func newFlowHarnessWithBackoff(t *testing.T, backoff domain.BackoffPolicy) *flow
 		t:                t,
 		pgStore:          pgStore,
 		redisCli:         redisCli,
+		rawRedis:         rawRedis,
 		producer:         producer,
 		reader:           reader,
 		handler:          handler,
@@ -474,14 +496,14 @@ func dropPGDatabase(adminDB *sql.DB, dbName string) {
 	_, _ = adminDB.ExecContext(ctx, "DROP DATABASE IF EXISTS "+dbName+" WITH (FORCE)")
 }
 
-func openIntegrationRedis(t *testing.T, ctx context.Context) *redis.Client {
+func resolveIntegrationRedisEnv(t *testing.T) (addr, password string, db int) {
 	t.Helper()
-	addr := strings.TrimSpace(os.Getenv("FERRY_TEST_REDIS_ADDR"))
+	addr = strings.TrimSpace(os.Getenv("FERRY_TEST_REDIS_ADDR"))
 	if addr == "" {
 		addr = defaultIntegrationRedis
 	}
-	password := os.Getenv("FERRY_TEST_REDIS_PASSWORD")
-	db := defaultIntegrationRedisDB
+	password = os.Getenv("FERRY_TEST_REDIS_PASSWORD")
+	db = defaultIntegrationRedisDB
 	if raw := strings.TrimSpace(os.Getenv("FERRY_TEST_REDIS_DB")); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil {
@@ -489,7 +511,13 @@ func openIntegrationRedis(t *testing.T, ctx context.Context) *redis.Client {
 		}
 		db = parsed
 	}
+	return addr, password, db
+}
 
+// openIntegrationRedis 打开一条独立的生产 *redis.Client 连接，供故障注入用例主动 Close 模拟不可用。
+func openIntegrationRedis(t *testing.T, ctx context.Context) *redis.Client {
+	t.Helper()
+	addr, password, db := resolveIntegrationRedisEnv(t)
 	cli, err := redis.New(ctx, addr, password, db)
 	if err != nil {
 		t.Fatalf("connect test redis %s db=%d (run `make up` first): %v", addr, db, err)

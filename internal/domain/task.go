@@ -121,6 +121,57 @@ type DeadLetterReplayFilter struct {
 	To         *time.Time
 }
 
+// ValidateDeadLetterReplayBatchSize 校验批量死信勾选模式的 ID 条数必须位于 1..MaxDeadLetterReplayBatch。
+func ValidateDeadLetterReplayBatchSize(count int) error {
+	if count == 0 || count > MaxDeadLetterReplayBatch {
+		return NewValidationError("task_ids", fmt.Sprintf("must contain between 1 and %d entries", MaxDeadLetterReplayBatch))
+	}
+	return nil
+}
+
+// Validate 校验批量死信筛选条件的不变量：勾选模式条数必须位于 1..MaxDeadLetterReplayBatch，
+// 条件模式的 from 不得晚于 to。入站 HTTP 边界解析后统一调用，仓储层不再重复校验。
+func (f DeadLetterReplayFilter) Validate() error {
+	if f.TaskIDs != nil {
+		if err := ValidateDeadLetterReplayBatchSize(len(f.TaskIDs)); err != nil {
+			return err
+		}
+	}
+	if f.From != nil && f.To != nil && f.From.After(*f.To) {
+		return NewValidationError("from", "must not be after to")
+	}
+	return nil
+}
+
+// TaskReplayReset 封装 DEAD_LETTER 重放回 PENDING 的生命周期字段统一重置计划，
+// 单条重放（Task.Replay）与批量重放（Store.ReplayDeadLetters）共享同一份领域规则。
+type TaskReplayReset struct {
+	Status      TaskStatus
+	Attempt     int
+	NextRunAt   time.Time
+	DeadlineAt  time.Time
+	LastError   string
+	CompletedAt *time.Time
+	UpdatedAt   time.Time
+}
+
+// NewTaskReplayReset 以 now 为基准生成重置计划：状态回 PENDING、尝试清零、
+// next_run_at 立即到期、deadline_at 顺延 defaultWindow，并清空 last_error 与 completed_at。
+func NewTaskReplayReset(defaultWindow time.Duration, now time.Time) (TaskReplayReset, error) {
+	if defaultWindow <= 0 {
+		return TaskReplayReset{}, NewValidationError("default_window", "must be > 0")
+	}
+	ts := now.UTC()
+	return TaskReplayReset{
+		Status:     TaskStatusPending,
+		Attempt:    0,
+		NextRunAt:  ts,
+		DeadlineAt: ts.Add(defaultWindow),
+		LastError:  "",
+		UpdatedAt:  ts,
+	}, nil
+}
+
 // SkippedDisabledEndpoint 汇总因目标 Endpoint 处于禁用态而在批量 Replay 中被跳过的死信统计。
 type SkippedDisabledEndpoint struct {
 	EndpointID   uuid.UUID
@@ -315,9 +366,6 @@ func (t Task) isScheduledOrDeferred() bool {
 	if t.Attempt > 0 || t.Status == TaskStatusRetrying {
 		return true
 	}
-	if t.ReplayCount == 0 && t.NextRunAt.After(t.CreatedAt) {
-		return true
-	}
 	return t.NextRunAt.After(t.UpdatedAt)
 }
 
@@ -442,19 +490,18 @@ func (t *Task) Replay(ep Endpoint, defaultWindow time.Duration, now time.Time) e
 	if !ep.Enabled {
 		return ErrEndpointDisabled
 	}
-	if defaultWindow <= 0 {
-		return NewValidationError("default_window", "must be > 0")
+	reset, err := NewTaskReplayReset(defaultWindow, now)
+	if err != nil {
+		return err
 	}
-
-	ts := now.UTC()
-	t.Status = TaskStatusPending
-	t.Attempt = 0
+	t.Status = reset.Status
+	t.Attempt = reset.Attempt
 	t.ReplayCount++
-	t.NextRunAt = ts
-	t.DeadlineAt = ts.Add(defaultWindow)
-	t.LastError = ""
-	t.CompletedAt = nil
-	t.UpdatedAt = ts
+	t.NextRunAt = reset.NextRunAt
+	t.DeadlineAt = reset.DeadlineAt
+	t.LastError = reset.LastError
+	t.CompletedAt = reset.CompletedAt
+	t.UpdatedAt = reset.UpdatedAt
 	return nil
 }
 

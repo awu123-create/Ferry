@@ -77,15 +77,11 @@ type deliveryAttemptResponse struct {
 }
 
 func toTaskResponse(task domain.Task) taskResponse {
-	rawPayload := jsontext.Value(task.Payload)
-	if !rawPayload.IsValid() {
-		rawPayload = jsontext.Value("null")
-	}
 	return taskResponse{
 		ID:             task.ID,
 		EndpointID:     task.EndpointID,
 		IdempotencyKey: task.IdempotencyKey,
-		Payload:        rawPayload,
+		Payload:        jsontext.Value(task.Payload),
 		PayloadSHA256:  task.PayloadSHA256,
 		Headers:        task.Headers,
 		Status:         string(task.Status),
@@ -136,7 +132,8 @@ func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(req.Payload) == 0 || !req.Payload.IsValid() {
+	// JSON 语法合法性已由 decodeJSONBody 拦截；入站边界在查库前拦截缺失必填 payload 与超限字节数。
+	if len(req.Payload) == 0 {
 		h.writeDomainError(w, domain.NewValidationError("payload", "must be a non-empty valid JSON value"))
 		return
 	}

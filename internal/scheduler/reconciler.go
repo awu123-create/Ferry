@@ -9,16 +9,12 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"github.com/awu123-create/ferry/internal/config"
 	"github.com/awu123-create/ferry/internal/domain"
 )
 
-const (
-	defaultReconcileInterval    = 60 * time.Second
-	defaultReconcileGrace       = 60 * time.Second
-	defaultReconcileBatchSize   = 500
-	maxReconcileBatchSize       = 1000
-	defaultReconcilePageTimeout = 5 * time.Second
-)
+// defaultReconcilePageTimeout 限制单个对账分页的总时长，独立于可配置的对账周期。
+const defaultReconcilePageTimeout = 5 * time.Second
 
 // ReconcilerConfig 配置后台对账循环的周期、宽限期、单页数量、单页超时与失败退避上限。
 type ReconcilerConfig struct {
@@ -55,26 +51,26 @@ func NewReconciler(
 	if queue == nil {
 		return nil, fmt.Errorf("reconciler requires a ReconcileQueue")
 	}
-	if cfg.BatchSize > maxReconcileBatchSize {
-		return nil, fmt.Errorf("reconciler batch size must be <= %d", maxReconcileBatchSize)
+	if cfg.BatchSize > config.MaxReconcileBatchSize {
+		return nil, fmt.Errorf("reconciler batch size must be <= %d", config.MaxReconcileBatchSize)
 	}
 	if log == nil {
 		log = zap.NewNop()
 	}
 	if cfg.Interval <= 0 {
-		cfg.Interval = defaultReconcileInterval
+		cfg.Interval = config.DefaultReconcileInterval
 	}
 	if cfg.Grace <= 0 {
-		cfg.Grace = defaultReconcileGrace
+		cfg.Grace = config.DefaultReconcileGrace
 	}
 	if cfg.BatchSize <= 0 {
-		cfg.BatchSize = defaultReconcileBatchSize
+		cfg.BatchSize = config.DefaultReconcileBatchSize
 	}
 	if cfg.PageTimeout <= 0 {
 		cfg.PageTimeout = defaultReconcilePageTimeout
 	}
 	if cfg.ErrorBackoffCap <= 0 {
-		cfg.ErrorBackoffCap = defaultSchedulerErrorBackoff
+		cfg.ErrorBackoffCap = config.DefaultSchedulerErrorBackoffCap
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now

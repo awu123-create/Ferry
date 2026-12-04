@@ -6,14 +6,12 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
+	"github.com/awu123-create/ferry/internal/config"
 )
 
-const (
-	defaultDelayedBatchSize    = 100
-	defaultDelayedPollInterval = 100 * time.Millisecond
-	defaultDelayedLeaseTTL     = 30 * time.Second
-	defaultDelayedStepTimeout  = 5 * time.Second
-)
+// defaultDelayedStepTimeout 限制单轮“领取 + 发 Kafka + 删除租约”的总时长，独立于可配置的租约时长。
+const defaultDelayedStepTimeout = 5 * time.Second
 
 // DelayedForwarderConfig 配置延迟池转发器的扫描间隔、单批数量、Schedule Lease 时长与失败退避上限。
 type DelayedForwarderConfig struct {
@@ -50,16 +48,16 @@ func NewDelayedForwarder(
 		log = zap.NewNop()
 	}
 	if cfg.BatchSize <= 0 {
-		cfg.BatchSize = defaultDelayedBatchSize
+		cfg.BatchSize = config.DefaultDelayedBatchSize
 	}
 	if cfg.PollInterval <= 0 {
-		cfg.PollInterval = defaultDelayedPollInterval
+		cfg.PollInterval = config.DefaultDelayedPollInterval
 	}
 	if cfg.LeaseTTL <= 0 {
-		cfg.LeaseTTL = defaultDelayedLeaseTTL
+		cfg.LeaseTTL = config.DefaultDelayedLeaseTTL
 	}
 	if cfg.ErrorBackoffCap <= 0 {
-		cfg.ErrorBackoffCap = defaultSchedulerErrorBackoff
+		cfg.ErrorBackoffCap = config.DefaultSchedulerErrorBackoffCap
 	}
 	return &DelayedForwarder{
 		log:       log,
@@ -99,19 +97,11 @@ func (f *DelayedForwarder) forwardOnce(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("publish %d claimed delayed tasks: %w", len(batch.TaskIDs), pubErr)
 	}
 
-	// Kafka 已经确认收到这批任务了：
-	// 正常情况下沿用本轮共同的超时时间（包一层 WithoutCancel，防止刚发完 Kafka 撞上停机把删除中途打断）；
-	// 如果这时父 ctx 已经取消（进程正在停机），就改用独立的短超时（仍受 roundTimeout 限制，默认 5s 且不超过租约一半）把删除收尾做完。
-	var (
-		ackCtx    context.Context
-		cancelAck context.CancelFunc
-	)
-	if ctx.Err() != nil {
-		ackCtx, cancelAck = context.WithTimeout(context.WithoutCancel(ctx), roundTimeout)
-	} else {
-		deadline, _ := roundCtx.Deadline()
-		ackCtx, cancelAck = context.WithDeadline(context.WithoutCancel(ctx), deadline)
-	}
+	// Kafka 已经确认收到这批任务了：收尾 AckDelayed 包一层 WithoutCancel，防止刚发完 Kafka 撞上停机把删除中途打断；
+	// 无论停机与否都沿用本轮 Claim/Publish 已共享的同一截止时间（严格小于租约一半），
+	// 停机时不额外追加一整轮 roundTimeout，保证整轮总耗时绝不越过 Schedule Lease 有效期。
+	deadline, _ := roundCtx.Deadline()
+	ackCtx, cancelAck := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 	defer cancelAck()
 
 	if ackErr := f.queue.AckDelayed(ackCtx, batch); ackErr != nil {

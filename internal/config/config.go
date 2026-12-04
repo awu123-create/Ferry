@@ -36,6 +36,40 @@ const (
 	DefaultBackoffJitterCap = 30 * time.Second
 )
 
+// 入站校验上限、调度轮询与后台对账的共享默认常量：环境变量解析缺省值与
+// 组件构造函数的零值回填统一引用本组常量，同一条默认规则只保留一份实现。
+const (
+	// DefaultMaxPayloadBytes 定义单条任务载荷与请求体的字节上限（1 MiB）。
+	DefaultMaxPayloadBytes = 1 << 20
+	// DefaultOutboxBatchSize / DefaultOutboxPollInterval / DefaultOutboxBatchTimeout
+	// 定义 Outbox Relay 单批数量、定时轮询间隔与单批事务超时。
+	DefaultOutboxBatchSize    = 100
+	DefaultOutboxPollInterval = 500 * time.Millisecond
+	DefaultOutboxBatchTimeout = 5 * time.Second
+	// DefaultDelayedPollInterval / DefaultDelayedBatchSize / DefaultDelayedLeaseTTL
+	// 定义延迟池转发器的轮询间隔、单批数量与 Schedule Lease 时长。
+	DefaultDelayedPollInterval = 100 * time.Millisecond
+	DefaultDelayedBatchSize    = 100
+	DefaultDelayedLeaseTTL     = 30 * time.Second
+	// DefaultSchedulerErrorBackoffCap 定义调度循环出错退避的封顶间隔。
+	DefaultSchedulerErrorBackoffCap = 5 * time.Second
+	// DefaultReconcileInterval / DefaultReconcileGrace / DefaultReconcileBatchSize
+	// 定义后台对账循环的周期、宽限期与单页数量；MaxReconcileBatchSize 为单页合法上限。
+	DefaultReconcileInterval  = 60 * time.Second
+	DefaultReconcileGrace     = 60 * time.Second
+	DefaultReconcileBatchSize = 500
+	MaxReconcileBatchSize     = 1000
+	// DefaultWorkerConcurrency / DefaultExecutionLockGrace / DefaultExecutionLockFallbackDelay
+	// 定义 Worker 并发度、执行锁保护余量与抢锁争用兜底时长。
+	DefaultWorkerConcurrency          = 32
+	DefaultExecutionLockGrace         = 15 * time.Second
+	DefaultExecutionLockFallbackDelay = 5 * time.Second
+	// DefaultMaxResponseSnippetBytes 定义出站响应片段的截断上限。
+	DefaultMaxResponseSnippetBytes = 1024
+	// DefaultShutdownDrainTimeout 定义进程停机排空在途工作的超时上限。
+	DefaultShutdownDrainTimeout = 25 * time.Second
+)
+
 // ServerConfig 保存 ferry-server 的 12-Factor 环境变量配置。
 type ServerConfig struct {
 	HTTPAddr                 string
@@ -117,18 +151,18 @@ func LoadServerConfig() (ServerConfig, error) {
 		SlowSQLThreshold:         200 * time.Millisecond,
 		DefaultMaxAttempts:       DefaultMaxAttempts,
 		DefaultTaskWindow:        DefaultTaskWindow,
-		OutboxBatchSize:          100,
-		OutboxPollInterval:       500 * time.Millisecond,
-		OutboxBatchTimeout:       5 * time.Second,
-		DelayedPollInterval:      100 * time.Millisecond,
-		DelayedBatchSize:         100,
-		DelayedLeaseTTL:          30 * time.Second,
-		SchedulerErrorBackoffCap: 5 * time.Second,
-		ReconcileInterval:        60 * time.Second,
-		ReconcileGrace:           60 * time.Second,
-		ReconcileBatchSize:       500,
-		MaxPayloadBytes:          1 << 20,
-		ShutdownDrainTimeout:     25 * time.Second,
+		OutboxBatchSize:          DefaultOutboxBatchSize,
+		OutboxPollInterval:       DefaultOutboxPollInterval,
+		OutboxBatchTimeout:       DefaultOutboxBatchTimeout,
+		DelayedPollInterval:      DefaultDelayedPollInterval,
+		DelayedBatchSize:         DefaultDelayedBatchSize,
+		DelayedLeaseTTL:          DefaultDelayedLeaseTTL,
+		SchedulerErrorBackoffCap: DefaultSchedulerErrorBackoffCap,
+		ReconcileInterval:        DefaultReconcileInterval,
+		ReconcileGrace:           DefaultReconcileGrace,
+		ReconcileBatchSize:       DefaultReconcileBatchSize,
+		MaxPayloadBytes:          DefaultMaxPayloadBytes,
+		ShutdownDrainTimeout:     DefaultShutdownDrainTimeout,
 	}
 
 	var err error
@@ -260,8 +294,8 @@ func (c ServerConfig) validate() error {
 	if c.ReconcileGrace <= 0 {
 		return fmt.Errorf("FERRY_RECONCILE_GRACE must be > 0")
 	}
-	if c.ReconcileBatchSize < 1 || c.ReconcileBatchSize > 1000 {
-		return fmt.Errorf("FERRY_RECONCILE_BATCH_SIZE must be between 1 and 1000")
+	if c.ReconcileBatchSize < 1 || c.ReconcileBatchSize > MaxReconcileBatchSize {
+		return fmt.Errorf("FERRY_RECONCILE_BATCH_SIZE must be between 1 and %d", MaxReconcileBatchSize)
 	}
 	if c.MaxPayloadBytes <= 0 {
 		return fmt.Errorf("FERRY_MAX_PAYLOAD_BYTES must be > 0")
@@ -286,16 +320,16 @@ func LoadWorkerConfig() (WorkerConfig, error) {
 		RedisDB:                    0,
 		LogLevel:                   envString("FERRY_LOG_LEVEL", "info"),
 		SlowSQLThreshold:           200 * time.Millisecond,
-		WorkerConcurrency:          32,
-		ExecutionLockGrace:         15 * time.Second,
-		ExecutionLockFallbackDelay: 5 * time.Second,
+		WorkerConcurrency:          DefaultWorkerConcurrency,
+		ExecutionLockGrace:         DefaultExecutionLockGrace,
+		ExecutionLockFallbackDelay: DefaultExecutionLockFallbackDelay,
 		BackoffBase:                DefaultBackoffBase,
 		BackoffMultiplier:          DefaultBackoffMultiplier,
 		BackoffCap:                 DefaultBackoffCap,
 		BackoffJitterRatio:         DefaultBackoffJitterRatio,
 		BackoffJitterCap:           DefaultBackoffJitterCap,
-		MaxResponseSnippetBytes:    1024,
-		ShutdownDrainTimeout:       25 * time.Second,
+		MaxResponseSnippetBytes:    DefaultMaxResponseSnippetBytes,
+		ShutdownDrainTimeout:       DefaultShutdownDrainTimeout,
 	}
 
 	var err error

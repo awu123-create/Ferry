@@ -19,12 +19,11 @@ import (
 const (
 	// initialExecutionLockTTL 为 Step A 首次抢锁的短租约，仅覆盖读库与前置守卫；
 	// 读到 Endpoint 后再核对锁持有人 token 并按 timeout_ms + LockGrace 续期，避免短超时任务白占 75s 锁。
-	initialExecutionLockTTL  = 15 * time.Second
-	defaultLockFallbackDelay = 5 * time.Second
-	lockReleaseTimeout       = 5 * time.Second
-	pollErrorBackoff         = 200 * time.Millisecond
-	periodicCommitPeriod     = 500 * time.Millisecond
-	finalCommitTimeout       = 5 * time.Second
+	initialExecutionLockTTL = 15 * time.Second
+	lockReleaseTimeout      = 5 * time.Second
+	pollErrorBackoff        = 200 * time.Millisecond
+	periodicCommitPeriod    = 500 * time.Millisecond
+	finalCommitTimeout      = 5 * time.Second
 )
 
 // Config 配置 Worker 并发度、执行锁保护余量、抢锁争用兜底时长、退避策略、优雅停机排空超时与时钟来源。
@@ -84,16 +83,16 @@ func NewWorker(
 		log = zap.NewNop()
 	}
 	if cfg.Concurrency <= 0 {
-		cfg.Concurrency = 32
+		cfg.Concurrency = config.DefaultWorkerConcurrency
 	}
 	if cfg.LockGrace <= 0 {
-		cfg.LockGrace = 15 * time.Second
+		cfg.LockGrace = config.DefaultExecutionLockGrace
 	}
 	if cfg.LockFallbackDelay <= 0 {
-		cfg.LockFallbackDelay = defaultLockFallbackDelay
+		cfg.LockFallbackDelay = config.DefaultExecutionLockFallbackDelay
 	}
 	if cfg.ShutdownDrainTimeout <= 0 {
-		cfg.ShutdownDrainTimeout = 25 * time.Second
+		cfg.ShutdownDrainTimeout = config.DefaultShutdownDrainTimeout
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now

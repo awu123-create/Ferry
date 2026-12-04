@@ -354,22 +354,16 @@ func TestDelayedForwarder_ShortLeaseSharesRoundDeadlineAndCancelsSlowPublish(t *
 
 func TestDelayedForwarder_ShutdownAfterPublishStillAcksLease(t *testing.T) {
 	cases := []struct {
-		name      string
-		leaseTTL  time.Duration
-		minBudget time.Duration
-		maxBudget time.Duration
+		name     string
+		leaseTTL time.Duration
 	}{
 		{
-			name:      "default_30s_lease_gets_5s_shutdown_budget",
-			leaseTTL:  30 * time.Second,
-			minBudget: 4 * time.Second,
-			maxBudget: 6 * time.Second,
+			name:     "default_30s_lease",
+			leaseTTL: 30 * time.Second,
 		},
 		{
-			name:      "short_40ms_lease_caps_shutdown_budget_to_half_lease",
-			leaseTTL:  40 * time.Millisecond,
-			minBudget: 5 * time.Millisecond,
-			maxBudget: 30 * time.Millisecond,
+			name:     "short_40ms_lease",
+			leaseTTL: 40 * time.Millisecond,
 		},
 	}
 
@@ -383,11 +377,11 @@ func TestDelayedForwarder_ShutdownAfterPublishStillAcksLease(t *testing.T) {
 					{TaskIDs: []uuid.UUID{id}, LeaseUntilMs: 9999},
 				},
 			}
-			var cancelledAt time.Time
+			var ackedDuringShutdown bool
 			pub := &fakeReadyPublisher{
 				onPublish: func(_ context.Context, _ []uuid.UUID, _ int) error {
 					// 模拟推入 Kafka 确认的瞬间收到 SIGTERM：Forwarder 仍需用受 roundTimeout 约束的独立短超时完成条件 ZREM。
-					cancelledAt = time.Now()
+					ackedDuringShutdown = true
 					cancel()
 					return nil
 				},
@@ -415,9 +409,12 @@ func TestDelayedForwarder_ShutdownAfterPublishStillAcksLease(t *testing.T) {
 			if queue.ackCtxErr != nil {
 				t.Fatalf("expected AckDelayed called with non-cancelled ctx, got %v", queue.ackCtxErr)
 			}
-			ackBudget := queue.ackDeadline.Sub(cancelledAt)
-			if ackBudget < tc.minBudget || ackBudget > tc.maxBudget {
-				t.Fatalf("expected shutdown ack budget in [%v, %v], got %v", tc.minBudget, tc.maxBudget, ackBudget)
+			// 停机收尾必须沿用本轮 Claim 时锁定的共享截止时间，不得额外追加一整轮 roundTimeout。
+			if !queue.ackDeadline.Equal(queue.claimDeadline) {
+				t.Fatalf("expected shutdown ack to reuse the round deadline, got ack=%v claim=%v", queue.ackDeadline, queue.claimDeadline)
+			}
+			if !ackedDuringShutdown {
+				t.Fatal("expected publish to trigger shutdown before ack")
 			}
 		})
 	}

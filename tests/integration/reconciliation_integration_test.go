@@ -155,7 +155,7 @@ func TestReconciliationFlushDBDisasterSelfHealsAcrossPagesIntegration(t *testing
 	// 灾难瞬间：清空整个测试隔离 Redis 库。
 	flushCtx, cancelFlush := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelFlush()
-	if err := h.redisCli.Raw().FlushDB(flushCtx).Err(); err != nil {
+	if err := h.rawRedis.FlushDB(flushCtx).Err(); err != nil {
 		t.Fatalf("FlushDB failed: %v", err)
 	}
 	if _, exists := h.delayedScore(inflight[0].ID); exists {

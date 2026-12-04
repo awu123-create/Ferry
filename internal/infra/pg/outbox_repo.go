@@ -17,10 +17,8 @@ import (
 )
 
 const (
-	defaultOutboxBatchLimit   = 100
-	defaultOutboxBatchTimeout = 5 * time.Second
-	outboxNotifyChannel       = "ferry_outbox"
-	listenerCloseTimeout      = 2 * time.Second
+	outboxNotifyChannel  = "ferry_outbox"
+	listenerCloseTimeout = 2 * time.Second
 )
 
 // ClaimAndDispatchImmediateOutbox 在有界事务内通过 FOR UPDATE SKIP LOCKED 抢占最多 limit 条
@@ -80,19 +78,17 @@ func (s *Store) claimAndDispatchOutbox(
 	limit int,
 	dispatch func(ctx context.Context, rows []outboxPO) error,
 ) (int, error) {
+	// 抢占事务包含外部回调，必须由调用方绑定明确截止时间（如调度层 BatchTimeout），
+	// 非法入参直接显式报错，不静默回退默认值。
 	if limit <= 0 {
-		limit = defaultOutboxBatchLimit
+		return 0, fmt.Errorf("outbox claim limit must be > 0, got %d", limit)
 	}
-
-	txCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		txCtx, cancel = context.WithTimeout(ctx, defaultOutboxBatchTimeout)
-		defer cancel()
+		return 0, fmt.Errorf("outbox claim ctx must carry a deadline to bound the dispatch transaction")
 	}
 
 	var claimed int
-	err := s.db.WithContext(txCtx).Transaction(func(tx *gorm.DB) error {
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var rows []outboxPO
 		if err := tx.
 			Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}, filter).
@@ -105,7 +101,7 @@ func (s *Store) claimAndDispatchOutbox(
 			return nil
 		}
 
-		if err := dispatch(txCtx, rows); err != nil {
+		if err := dispatch(ctx, rows); err != nil {
 			return err
 		}
 
