@@ -58,7 +58,7 @@ make down                      # 停止容器（清卷使用 docker compose -f d
 | 调度与执行 | `internal/scheduler/*_test.go`、`internal/worker/*_test.go` | `Outbox` `LISTEN/NOTIFY` 与定时兜底唤醒、积压连批搬空、退避重试；`Worker` Step A~E 流程、锁续期、并发上限与优雅停机 | 内存 fake |
 | 配置与日志 | `internal/config/*_test.go`、`internal/logger/*_test.go` | 环境变量解析与 `.env.example` 对齐、采样日志与 `WithTaskID` 透传、全仓静态日志短语 AST 门禁、GORM 慢查询适配 | 纯内存 |
 | 出站 HTTP 客户端 | `internal/infra/httpclient/*_test.go` | 原始字节与签名头透传、超时、响应截断、禁 3xx 重定向、2xx 读体失败保护、状态码分类与 `Retry-After` 解析 | 本地 `httptest.Server` |
-| PostgreSQL 存储 | `internal/infra/pg/store_test.go` | SQL 事务与约束：`ON CONFLICT DO NOTHING` 并发幂等、`BYTEA` 保真、乐观锁更新与取消竞态、`SKIP LOCKED` 锁定与回滚、`LISTEN/NOTIFY` 触发器、`Endpoint` `updated_at` 乐观锁 | 跑完迁移的真实 PostgreSQL |
+| PostgreSQL 存储 | `internal/infra/pg/*_test.go` | SQL 事务与约束：`ON CONFLICT DO NOTHING` 并发幂等、`BYTEA` 保真、乐观锁更新与取消竞态、`SKIP LOCKED` 锁定与回滚、`LISTEN/NOTIFY` 触发器、`Endpoint` `updated_at` 乐观锁 | 跑完迁移的真实 PostgreSQL |
 | Redis 适配器 | `internal/infra/redis/*_test.go` | 原子操作与 Lua 脚本：`SetNX` 互斥、核对持有人 token 续期（`PEXPIRE`）与释放、过期接管防误删、延迟池租约与取消标记脚本 | 真实 Redis（DB 14） |
 | Kafka 适配器 | `internal/infra/kafka/*_test.go` | `producer_test.go` 测 `RecordDeliveryTimeout` 校验与短 `ctx` 超时退出；`reader_test.go` 测连续 Offset 水位推进与分区撤销边界；`stream_test.go` 测真实 Broker 生产、消费、乱序 `Ack` 与重启恢复 | 内存 + 真实 Kafka |
 | 端到端集成测试 | `tests/integration/<scene>_integration_test.go` | 一条核心业务主链路一个文件：真实组装 `api`、`scheduler`、`worker`、`pg`、`redis`、`kafka`、`httpclient` 与 `httptest` 下游，验证跨层协作 | 真实 PG + Redis + Kafka |
