@@ -164,7 +164,7 @@ func (h *setCommandCaptureHook) ProcessPipelineHook(next goredis.ProcessPipeline
 func TestExecutionLock_AcquireCeilsSubAndFractionalMillisecondTTL(t *testing.T) {
 	client := openTestRedis(t)
 	hook := &setCommandCaptureHook{}
-	client.Raw().AddHook(hook)
+	redis.RawClient(client).AddHook(hook)
 	ctx := context.Background()
 
 	cases := []struct {

@@ -10,6 +10,7 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/awu123-create/ferry/internal/domain"
+	"github.com/awu123-create/ferry/internal/infra/redis"
 )
 
 func TestReconciliation_InspectDelayedTasksClassifiesPoolLeaseAndLock(t *testing.T) {
@@ -33,7 +34,7 @@ func TestReconciliation_InspectDelayedTasksClassifiesPoolLeaseAndLock(t *testing
 	orphanLeaseID := uuid.New()
 
 	scheduleMs := now.Add(30 * time.Second).Truncate(time.Millisecond).UnixMilli()
-	if err := client.Raw().ZAdd(ctx, "ferry:delayed", goredis.Z{
+	if err := redis.RawClient(client).ZAdd(ctx, "ferry:delayed", goredis.Z{
 		Score:  float64(scheduleMs),
 		Member: scheduledID.String(),
 	}, goredis.Z{
@@ -49,16 +50,16 @@ func TestReconciliation_InspectDelayedTasksClassifiesPoolLeaseAndLock(t *testing
 		t.Fatalf("seed ferry:delayed failed: %v", err)
 	}
 	// leasedID 的租约登记与池中分数同毫秒，模拟 Forwarder 转发途中的活跃 Schedule Lease。
-	if err := client.Raw().HSet(ctx, "ferry:delayed:lease", leasedID.String(), scheduleMs).Err(); err != nil {
+	if err := redis.RawClient(client).HSet(ctx, "ferry:delayed:lease", leasedID.String(), scheduleMs).Err(); err != nil {
 		t.Fatalf("seed active lease failed: %v", err)
 	}
 	// 分数已变迁后残留的旧租约：分数不相等即视为非活跃租约。
-	if err := client.Raw().HSet(ctx, "ferry:delayed:lease", staleLeaseID.String(), scheduleMs-1000).Err(); err != nil {
+	if err := redis.RawClient(client).HSet(ctx, "ferry:delayed:lease", staleLeaseID.String(), scheduleMs-1000).Err(); err != nil {
 		t.Fatalf("seed stale lease failed: %v", err)
 	}
 	// 不在池中的任务即使残留租约登记也不得误判活跃。
 	orphanLeaseMs := scheduleMs + 15000
-	if err := client.Raw().HSet(ctx, "ferry:delayed:lease", orphanLeaseID.String(), orphanLeaseMs).Err(); err != nil {
+	if err := redis.RawClient(client).HSet(ctx, "ferry:delayed:lease", orphanLeaseID.String(), orphanLeaseMs).Err(); err != nil {
 		t.Fatalf("seed orphan lease failed: %v", err)
 	}
 	lockToken, acquired, err := client.AcquireExecutionLock(ctx, lockedID, 5*time.Second)
@@ -112,13 +113,13 @@ func TestReconciliation_RestoreDelayedBatchUsesRedisTimeAndNXSemantics(t *testin
 
 	// 池中已有正式排期：NX 不得覆盖，且其匹配的有效租约登记必须原样保留。
 	presentScore := redisNow(t, client).Add(30 * time.Second).Truncate(time.Millisecond).UnixMilli()
-	if err := client.Raw().ZAdd(ctx, "ferry:delayed", goredis.Z{
+	if err := redis.RawClient(client).ZAdd(ctx, "ferry:delayed", goredis.Z{
 		Score:  float64(presentScore),
 		Member: presentID.String(),
 	}).Err(); err != nil {
 		t.Fatalf("seed present member failed: %v", err)
 	}
-	if err := client.Raw().HSet(ctx, "ferry:delayed:lease", presentID.String(), presentScore).Err(); err != nil {
+	if err := redis.RawClient(client).HSet(ctx, "ferry:delayed:lease", presentID.String(), presentScore).Err(); err != nil {
 		t.Fatalf("seed present lease failed: %v", err)
 	}
 
@@ -136,19 +137,19 @@ func TestReconciliation_RestoreDelayedBatchUsesRedisTimeAndNXSemantics(t *testin
 		t.Fatalf("CancelDelayed failed: %v", err)
 	}
 	cancelledResidue := redisNow(t, client).Add(20 * time.Second).UnixMilli()
-	if err := client.Raw().ZAdd(ctx, "ferry:delayed", goredis.Z{
+	if err := redis.RawClient(client).ZAdd(ctx, "ferry:delayed", goredis.Z{
 		Score:  float64(cancelledResidue),
 		Member: cancelledID.String(),
 	}).Err(); err != nil {
 		t.Fatalf("seed cancelled residue failed: %v", err)
 	}
-	if err := client.Raw().HSet(ctx, "ferry:delayed:lease", cancelledID.String(), cancelledResidue).Err(); err != nil {
+	if err := redis.RawClient(client).HSet(ctx, "ferry:delayed:lease", cancelledID.String(), cancelledResidue).Err(); err != nil {
 		t.Fatalf("seed cancelled lease residue failed: %v", err)
 	}
 
 	// missingID 预留一条孤儿租约残留：NX 实际新增时才允许清掉。
 	orphanLeaseMs := redisNow(t, client).Add(15 * time.Second).UnixMilli()
-	if err := client.Raw().HSet(ctx, "ferry:delayed:lease", missingID.String(), orphanLeaseMs).Err(); err != nil {
+	if err := redis.RawClient(client).HSet(ctx, "ferry:delayed:lease", missingID.String(), orphanLeaseMs).Err(); err != nil {
 		t.Fatalf("seed orphan lease failed: %v", err)
 	}
 
@@ -162,36 +163,36 @@ func TestReconciliation_RestoreDelayedBatchUsesRedisTimeAndNXSemantics(t *testin
 	}
 
 	// 1. 补回分数取自 Redis TIME，且残留孤儿租约记录已被清掉。
-	gotScore, err := client.Raw().ZScore(ctx, "ferry:delayed", missingID.String()).Result()
+	gotScore, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", missingID.String()).Result()
 	if err != nil {
 		t.Fatalf("expected missingID restored into ferry:delayed, got err=%v", err)
 	}
 	if delta := int64(gotScore) - beforeMs; delta < 0 || delta > 2000 {
 		t.Fatalf("expected restore score from Redis TIME near now, got delta=%dms", delta)
 	}
-	if _, err := client.Raw().HGet(ctx, "ferry:delayed:lease", missingID.String()).Result(); !errors.Is(err, goredis.Nil) {
+	if _, err := redis.RawClient(client).HGet(ctx, "ferry:delayed:lease", missingID.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected orphan lease cleaned after NX restore, got err=%v", err)
 	}
 
 	// 2. 池中已有正式排期未被覆盖，且匹配分数的有效租约登记未被误删。
-	gotPresent, err := client.Raw().ZScore(ctx, "ferry:delayed", presentID.String()).Result()
+	gotPresent, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", presentID.String()).Result()
 	if err != nil || int64(gotPresent) != presentScore {
 		t.Fatalf("expected present schedule preserved (%d), got %v err=%v", presentScore, gotPresent, err)
 	}
-	if _, err := client.Raw().HGet(ctx, "ferry:delayed:lease", presentID.String()).Result(); err != nil {
+	if _, err := redis.RawClient(client).HGet(ctx, "ferry:delayed:lease", presentID.String()).Result(); err != nil {
 		t.Fatalf("expected valid lease record preserved, got err=%v", err)
 	}
 
 	// 3. 持锁任务未被写回。
-	if _, err := client.Raw().ZScore(ctx, "ferry:delayed", lockedID.String()).Result(); !errors.Is(err, goredis.Nil) {
+	if _, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", lockedID.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected locked task kept out of ferry:delayed, got err=%v", err)
 	}
 
 	// 4. 取消任务被拒绝写回且池中/租约表残留被清理。
-	if _, err := client.Raw().ZScore(ctx, "ferry:delayed", cancelledID.String()).Result(); !errors.Is(err, goredis.Nil) {
+	if _, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", cancelledID.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected cancelled task cleaned from ferry:delayed, got err=%v", err)
 	}
-	if _, err := client.Raw().HGet(ctx, "ferry:delayed:lease", cancelledID.String()).Result(); !errors.Is(err, goredis.Nil) {
+	if _, err := redis.RawClient(client).HGet(ctx, "ferry:delayed:lease", cancelledID.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected cancelled lease residue cleaned, got err=%v", err)
 	}
 }

@@ -20,7 +20,7 @@ func openCleanDelayedRedis(t *testing.T) *redis.Client {
 	flush := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := client.Raw().FlushDB(ctx).Err(); err != nil {
+		if err := redis.RawClient(client).FlushDB(ctx).Err(); err != nil {
 			t.Fatalf("flush redis unit db failed: %v", err)
 		}
 	}
@@ -33,7 +33,7 @@ func redisNow(t *testing.T, client *redis.Client) time.Time {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	ts, err := client.Raw().Time(ctx).Result()
+	ts, err := redis.RawClient(client).Time(ctx).Result()
 	if err != nil {
 		t.Fatalf("read redis TIME failed: %v", err)
 	}
@@ -82,13 +82,13 @@ func TestDelayedQueue_ClaimLeaseConditionalAckAndExpiry(t *testing.T) {
 		t.Fatalf("AckDelayed failed: %v", err)
 	}
 
-	if _, err := client.Raw().ZScore(ctx, "ferry:delayed", dueAcked.String()).Result(); !errors.Is(err, goredis.Nil) {
+	if _, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", dueAcked.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected dueAcked removed after conditional ack, got err=%v", err)
 	}
-	if _, err := client.Raw().HGet(ctx, "ferry:delayed:lease", dueAcked.String()).Result(); !errors.Is(err, goredis.Nil) {
+	if _, err := redis.RawClient(client).HGet(ctx, "ferry:delayed:lease", dueAcked.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected dueAcked lease marker removed after ack, got err=%v", err)
 	}
-	reschedScore, err := client.Raw().ZScore(ctx, "ferry:delayed", dueRescheduled.String()).Result()
+	reschedScore, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", dueRescheduled.String()).Result()
 	if err != nil || int64(reschedScore) != newRunAt.UnixMilli() {
 		t.Fatalf("expected dueRescheduled preserved with score=%d, got score=%v err=%v", newRunAt.UnixMilli(), reschedScore, err)
 	}
@@ -97,7 +97,7 @@ func TestDelayedQueue_ClaimLeaseConditionalAckAndExpiry(t *testing.T) {
 	if err := client.CancelDelayed(ctx, futureTask, 2*time.Minute); err != nil {
 		t.Fatalf("CancelDelayed failed: %v", err)
 	}
-	if _, err := client.Raw().ZScore(ctx, "ferry:delayed", futureTask.String()).Result(); !errors.Is(err, goredis.Nil) {
+	if _, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", futureTask.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected futureTask removed by CancelDelayed, got err=%v", err)
 	}
 
@@ -149,7 +149,7 @@ func TestDelayedQueue_DeferContendedTaskUsesLockPTTLAndFallback(t *testing.T) {
 	if err := client.DeferContendedTask(ctx, lockedTask, 10*time.Second); err != nil {
 		t.Fatalf("DeferContendedTask(locked) failed: %v", err)
 	}
-	score, err := client.Raw().ZScore(ctx, "ferry:delayed", lockedTask.String()).Result()
+	score, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", lockedTask.String()).Result()
 	if err != nil {
 		t.Fatalf("expected lockedTask in ferry:delayed, got err=%v", err)
 	}
@@ -166,7 +166,7 @@ func TestDelayedQueue_DeferContendedTaskUsesLockPTTLAndFallback(t *testing.T) {
 	if err := client.DeferContendedTask(ctx, lockedTask, 10*time.Second); err != nil {
 		t.Fatalf("second DeferContendedTask failed: %v", err)
 	}
-	afterScore, err := client.Raw().ZScore(ctx, "ferry:delayed", lockedTask.String()).Result()
+	afterScore, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", lockedTask.String()).Result()
 	if err != nil || int64(afterScore) != existingRunAt.UnixMilli() {
 		t.Fatalf("expected genuine schedule preserved score=%d, got %v err=%v", existingRunAt.UnixMilli(), afterScore, err)
 	}
@@ -177,7 +177,7 @@ func TestDelayedQueue_DeferContendedTaskUsesLockPTTLAndFallback(t *testing.T) {
 	if err := client.DeferContendedTask(ctx, unlockedTask, 3*time.Second); err != nil {
 		t.Fatalf("DeferContendedTask(fallback) failed: %v", err)
 	}
-	fbScore, err := client.Raw().ZScore(ctx, "ferry:delayed", unlockedTask.String()).Result()
+	fbScore, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", unlockedTask.String()).Result()
 	if err != nil {
 		t.Fatalf("expected unlockedTask in ferry:delayed, got err=%v", err)
 	}
@@ -202,7 +202,7 @@ func TestDelayedQueue_ContentionReplacesLeaseAndPreservesGenuineSchedule(t *test
 	if err != nil || len(batch.TaskIDs) != 1 || batch.TaskIDs[0] != leasedContended {
 		t.Fatalf("ClaimDelayed expected [%s], got %+v err=%v", leasedContended, batch, err)
 	}
-	if _, err := client.Raw().HGet(ctx, "ferry:delayed:lease", leasedContended.String()).Result(); err != nil {
+	if _, err := redis.RawClient(client).HGet(ctx, "ferry:delayed:lease", leasedContended.String()).Result(); err != nil {
 		t.Fatalf("expected lease marker present in ferry:delayed:lease, got err=%v", err)
 	}
 
@@ -211,7 +211,7 @@ func TestDelayedQueue_ContentionReplacesLeaseAndPreservesGenuineSchedule(t *test
 		t.Fatalf("DeferContendedTask on leased member failed: %v", err)
 	}
 
-	wakeScore, err := client.Raw().ZScore(ctx, "ferry:delayed", leasedContended.String()).Result()
+	wakeScore, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", leasedContended.String()).Result()
 	if err != nil {
 		t.Fatalf("expected member still in ferry:delayed after DeferContendedTask: %v", err)
 	}
@@ -219,7 +219,7 @@ func TestDelayedQueue_ContentionReplacesLeaseAndPreservesGenuineSchedule(t *test
 	if wakeDelta < 1500 || wakeDelta > 4000 {
 		t.Fatalf("expected temporary 30s lease replaced by ~2s wake score, got deltaMs=%d (leaseUntilMs=%d)", wakeDelta, batch.LeaseUntilMs)
 	}
-	if _, err := client.Raw().HGet(ctx, "ferry:delayed:lease", leasedContended.String()).Result(); !errors.Is(err, goredis.Nil) {
+	if _, err := redis.RawClient(client).HGet(ctx, "ferry:delayed:lease", leasedContended.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected lease marker cleared after DeferContendedTask, got err=%v", err)
 	}
 
@@ -233,7 +233,7 @@ func TestDelayedQueue_ContentionReplacesLeaseAndPreservesGenuineSchedule(t *test
 	}); err != nil {
 		t.Fatalf("AckDelayed(same-ms boundary) failed: %v", err)
 	}
-	survivedScore, err := client.Raw().ZScore(ctx, "ferry:delayed", leasedContended.String()).Result()
+	survivedScore, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", leasedContended.String()).Result()
 	if err != nil || int64(survivedScore) != int64(wakeScore) {
 		t.Fatalf("expected contended wake entry preserved across AckDelayed, got score=%v err=%v", survivedScore, err)
 	}
@@ -258,7 +258,7 @@ func TestDelayedQueue_ContentionReplacesLeaseAndPreservesGenuineSchedule(t *test
 	if err := client.AckDelayed(ctx, sameMsBatch); err != nil {
 		t.Fatalf("AckDelayed(sameMsBatch) failed: %v", err)
 	}
-	gotSameMsScore, err := client.Raw().ZScore(ctx, "ferry:delayed", sameMsTask.String()).Result()
+	gotSameMsScore, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", sameMsTask.String()).Result()
 	if err != nil || int64(gotSameMsScore) != sameMsBatch.LeaseUntilMs {
 		t.Fatalf("expected genuine schedule at exact lease ms preserved (%d), got %v err=%v", sameMsBatch.LeaseUntilMs, gotSameMsScore, err)
 	}
@@ -274,10 +274,10 @@ func TestDelayedQueue_ContentionReplacesLeaseAndPreservesGenuineSchedule(t *test
 	if err := client.CancelDelayed(ctx, cancelLeased, 2*time.Minute); err != nil {
 		t.Fatalf("CancelDelayed(cancelLeased) failed: %v", err)
 	}
-	if _, err := client.Raw().ZScore(ctx, "ferry:delayed", cancelLeased.String()).Result(); !errors.Is(err, goredis.Nil) {
+	if _, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", cancelLeased.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected cancelLeased absent from ZSet, got err=%v", err)
 	}
-	if _, err := client.Raw().HGet(ctx, "ferry:delayed:lease", cancelLeased.String()).Result(); !errors.Is(err, goredis.Nil) {
+	if _, err := redis.RawClient(client).HGet(ctx, "ferry:delayed:lease", cancelLeased.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected cancelLeased absent from lease hash, got err=%v", err)
 	}
 }
@@ -305,14 +305,14 @@ func TestDelayedQueue_CancelMarkerBlocksLateWritesAndPreservesBatchSiblings(t *t
 		t.Fatalf("CancelDelayed failed: %v", err)
 	}
 
-	pttl, err := client.Raw().PTTL(ctx, "ferry:delayed:cancelled:"+cancelledID.String()).Result()
+	pttl, err := redis.RawClient(client).PTTL(ctx, "ferry:delayed:cancelled:"+cancelledID.String()).Result()
 	if err != nil || pttl <= 0 || pttl > 2*time.Minute {
 		t.Fatalf("expected cancel marker key PTTL in (0, 2m], got pttl=%v err=%v", pttl, err)
 	}
-	if _, err := client.Raw().ZScore(ctx, "ferry:delayed", cancelledID.String()).Result(); !errors.Is(err, goredis.Nil) {
+	if _, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", cancelledID.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected cancelledID absent from ferry:delayed, got err=%v", err)
 	}
-	if _, err := client.Raw().HGet(ctx, "ferry:delayed:lease", cancelledID.String()).Result(); !errors.Is(err, goredis.Nil) {
+	if _, err := redis.RawClient(client).HGet(ctx, "ferry:delayed:lease", cancelledID.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected cancelledID absent from ferry:delayed:lease, got err=%v", err)
 	}
 
@@ -321,7 +321,7 @@ func TestDelayedQueue_CancelMarkerBlocksLateWritesAndPreservesBatchSiblings(t *t
 	if err := client.DeferContendedTask(ctx, cancelledID, time.Second); err != nil {
 		t.Fatalf("DeferContendedTask on cancelled task failed: %v", err)
 	}
-	if _, err := client.Raw().ZScore(ctx, "ferry:delayed", cancelledID.String()).Result(); !errors.Is(err, goredis.Nil) {
+	if _, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", cancelledID.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected DeferContendedTask rejected by cancel marker, got err=%v", err)
 	}
 
@@ -329,7 +329,7 @@ func TestDelayedQueue_CancelMarkerBlocksLateWritesAndPreservesBatchSiblings(t *t
 	if err := client.ScheduleDelayed(ctx, cancelledID, futureRunAt, time.Second); err != nil {
 		t.Fatalf("ScheduleDelayed on cancelled task failed: %v", err)
 	}
-	if _, err := client.Raw().ZScore(ctx, "ferry:delayed", cancelledID.String()).Result(); !errors.Is(err, goredis.Nil) {
+	if _, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", cancelledID.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected ScheduleDelayed rejected by cancel marker, got err=%v", err)
 	}
 
@@ -339,10 +339,10 @@ func TestDelayedQueue_CancelMarkerBlocksLateWritesAndPreservesBatchSiblings(t *t
 	}); err != nil {
 		t.Fatalf("ScheduleDelayedBatch with cancelled sibling failed: %v", err)
 	}
-	if _, err := client.Raw().ZScore(ctx, "ferry:delayed", cancelledID.String()).Result(); !errors.Is(err, goredis.Nil) {
+	if _, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", cancelledID.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected cancelledID skipped in ScheduleDelayedBatch, got err=%v", err)
 	}
-	gotHealthy, err := client.Raw().ZScore(ctx, "ferry:delayed", healthyID.String()).Result()
+	gotHealthy, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", healthyID.String()).Result()
 	if err != nil || int64(gotHealthy) != futureRunAt.UnixMilli() {
 		t.Fatalf("expected healthyID scheduled at %d, got score=%v err=%v", futureRunAt.UnixMilli(), gotHealthy, err)
 	}
@@ -367,15 +367,15 @@ func TestDelayedQueue_ScheduleCeilsSubMillisecondAndEnforcesMinDelay(t *testing.
 		t.Fatalf("ScheduleDelayed(subMs) failed: %v", err)
 	}
 
-	gotExact, err := client.Raw().ZScore(ctx, "ferry:delayed", exactID.String()).Result()
+	gotExact, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", exactID.String()).Result()
 	if err != nil || int64(gotExact) != exactMs.UnixMilli() {
 		t.Fatalf("expected exact ms %d unchanged, got %v err=%v", exactMs.UnixMilli(), gotExact, err)
 	}
-	gotSubBatch, err := client.Raw().ZScore(ctx, "ferry:delayed", subBatchID.String()).Result()
+	gotSubBatch, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", subBatchID.String()).Result()
 	if err != nil || int64(gotSubBatch) != subMs.UnixMilli()+1 {
 		t.Fatalf("expected batch sub-ms rounded up to %d, got %v err=%v", subMs.UnixMilli()+1, gotSubBatch, err)
 	}
-	gotSubSingle, err := client.Raw().ZScore(ctx, "ferry:delayed", subSingleID.String()).Result()
+	gotSubSingle, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", subSingleID.String()).Result()
 	if err != nil || int64(gotSubSingle) != subMs.UnixMilli()+1 {
 		t.Fatalf("expected single sub-ms rounded up to %d, got %v err=%v", subMs.UnixMilli()+1, gotSubSingle, err)
 	}
@@ -388,7 +388,7 @@ func TestDelayedQueue_ScheduleCeilsSubMillisecondAndEnforcesMinDelay(t *testing.
 	if err := client.ScheduleDelayed(ctx, skewedID, pastInRedis, 300*time.Millisecond); err != nil {
 		t.Fatalf("ScheduleDelayed(minDelay) failed: %v", err)
 	}
-	gotSkewed, err := client.Raw().ZScore(ctx, "ferry:delayed", skewedID.String()).Result()
+	gotSkewed, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", skewedID.String()).Result()
 	if err != nil {
 		t.Fatalf("ZScore(skewedID) failed: %v", err)
 	}

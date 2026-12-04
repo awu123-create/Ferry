@@ -31,7 +31,7 @@ func (h *flowHarness) redisNow() time.Time {
 	h.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	ts, err := h.redisCli.Raw().Time(ctx).Result()
+	ts, err := h.rawRedis.Time(ctx).Result()
 	if err != nil {
 		h.t.Fatalf("read redis TIME failed: %v", err)
 	}
@@ -42,7 +42,7 @@ func (h *flowHarness) delayedScore(taskID uuid.UUID) (float64, bool) {
 	h.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	score, err := h.redisCli.Raw().ZScore(ctx, "ferry:delayed", taskID.String()).Result()
+	score, err := h.rawRedis.ZScore(ctx, "ferry:delayed", taskID.String()).Result()
 	if errors.Is(err, goredis.Nil) {
 		return 0, false
 	}
@@ -56,7 +56,7 @@ func (h *flowHarness) delayedLeaseExists(taskID uuid.UUID) bool {
 	h.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err := h.redisCli.Raw().HGet(ctx, "ferry:delayed:lease", taskID.String()).Result()
+	_, err := h.rawRedis.HGet(ctx, "ferry:delayed:lease", taskID.String()).Result()
 	if errors.Is(err, goredis.Nil) {
 		return false
 	}
@@ -354,7 +354,9 @@ func TestWorkerContentionAndEarlyArrivalIntegration(t *testing.T) {
 //  2. Worker B 查完 PG（还看到 PENDING）后在写延迟池前停顿 -> Worker A 放锁 + Cancel 接口返回 200 OK ->
 //     放行 Worker B 执行迟写 -> 真实 DelayedForwarder 轮询越过唤醒时长 -> 延迟池零残留且 Kafka 收到 0 条转发消息。
 func TestCancelConcurrentWithDelayedProducersZeroResidueIntegration(t *testing.T) {
-	ctx := context.Background()
+	// ClaimAndDispatchDelayedOutbox 抢占事务必须携带明确截止时间；栅栏同步全程留足 30s 预算。
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	var downstreamHits atomic.Int32
 
 	downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -539,7 +541,8 @@ func TestCancelConcurrentWithDelayedProducersZeroResidueIntegration(t *testing.T
 func TestOutboxDualChannelRedisFailureIsolationIntegration(t *testing.T) {
 	t.Run("closed_real_redis_client_publishes_immediate_and_deletes_outbox", func(t *testing.T) {
 		h := newFlowHarness(t)
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
 
 		// 使用独立连接并主动 Close 模拟真实 Redis 客户端不可用；此时不启动 Worker，严格遵守 Fail-Safe 约束。
 		deadRedis := openIntegrationRedis(t, ctx)

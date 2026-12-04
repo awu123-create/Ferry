@@ -36,11 +36,6 @@ func (c *Client) Ping(ctx context.Context) error {
 	return c.rdb.Ping(ctx).Err()
 }
 
-// Raw 返回底层 go-redis 客户端，供 Milestone 2/3 Lua 脚本适配器使用。
-func (c *Client) Raw() *goredis.Client {
-	return c.rdb
-}
-
 // Close 关闭底层 Redis 连接池。
 func (c *Client) Close() error {
 	if c == nil || c.rdb == nil {
