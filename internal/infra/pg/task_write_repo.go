@@ -57,7 +57,7 @@ func (s *Store) CreateTaskIdempotent(ctx context.Context, task domain.Task) (dom
 			if err != nil {
 				return fmt.Errorf("decode existing task: %w", err)
 			}
-			if err := exist.VerifyIdempotentReplay(task.EndpointID, task.IdempotencyKey, task.PayloadSHA256, task.Headers); err != nil {
+			if err := exist.VerifyIdempotentReplay(task); err != nil {
 				return err
 			}
 
@@ -85,7 +85,8 @@ func (s *Store) SavePreDeliveryDeadLetter(
 	reason string,
 	now time.Time,
 ) (bool, error) {
-	ts := now.UTC()
+	// PG TIMESTAMPTZ 只有微秒精度：统一截断到微秒，消除内存纳秒时间落库往返后的亚微秒漂移。
+	ts := now.UTC().Truncate(time.Microsecond)
 	res := s.db.WithContext(ctx).Model(&taskPO{}).Where("id = ? AND replay_count = ? AND attempt = ? AND status IN ('PENDING', 'RETRYING')", taskID, expectedReplayCount, expectedAttempt).Updates(map[string]any{
 		"status":       string(domain.TaskStatusDeadLetter),
 		"last_error":   reason,
@@ -139,7 +140,8 @@ func (s *Store) SaveDeliveryOutcome(
 // 在同一个 PostgreSQL 事务里把还没结束的 Task（PENDING 或 RETRYING）改成 CANCELLED，并顺手删掉还没发走的 outbox 记录
 // （见 docs/adr/0007-tactical-ddd-and-deep-module-seams.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
 func (s *Store) CancelTask(ctx context.Context, taskID uuid.UUID, now time.Time) (domain.Task, error) {
-	ts := now.UTC()
+	// PG TIMESTAMPTZ 只有微秒精度：统一截断到微秒，消除内存纳秒时间落库往返后的亚微秒漂移。
+	ts := now.UTC().Truncate(time.Microsecond)
 	var cancelled domain.Task
 
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

@@ -134,7 +134,7 @@ func (s *fakeTaskStore) CreateTaskIdempotent(_ context.Context, task domain.Task
 	key := taskKey{endpointID: task.EndpointID, idemKey: task.IdempotencyKey}
 	if existingID, exists := s.byKey[key]; exists {
 		existing := s.byID[existingID]
-		if err := existing.VerifyIdempotentReplay(task.EndpointID, task.IdempotencyKey, task.PayloadSHA256, task.Headers); err != nil {
+		if err := existing.VerifyIdempotentReplay(task); err != nil {
 			return domain.CreateTaskResult{}, err
 		}
 		return domain.CreateTaskResult{Task: existing, Created: false}, nil

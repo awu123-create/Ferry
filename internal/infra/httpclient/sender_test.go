@@ -22,7 +22,7 @@ func TestSender_PreservesRawBytesAndSignsPayload(t *testing.T) {
 	sentAt := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
 
 	var gotBody []byte
-	var gotSig, gotTS, gotTaskID, gotAttempt, gotCustom string
+	var gotSig, gotTS, gotTaskID, gotAttempt, gotCustom, gotContentType string
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var err error
@@ -35,11 +35,14 @@ func TestSender_PreservesRawBytesAndSignsPayload(t *testing.T) {
 		gotTaskID = r.Header.Get("X-Ferry-Task-ID")
 		gotAttempt = r.Header.Get("X-Ferry-Attempt")
 		gotCustom = r.Header.Get("X-Custom")
+		gotContentType = r.Header.Get("Content-Type")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("accepted"))
 	}))
 	defer srv.Close()
 
+	// domain.NewTask 已拒绝 x-ferry-* 保留头：自定义 Headers 只含小写业务头与显式 Content-Type，
+	// 系统强制头 X-Ferry-* 由 applyDeliveryHeaders 统一覆盖设置（不再需要静默过滤分支）。
 	sender := httpclient.NewSender(1024)
 	res := sender.Send(context.Background(), domain.DeliveryRequest{
 		TaskID:        taskID,
@@ -48,8 +51,8 @@ func TestSender_PreservesRawBytesAndSignsPayload(t *testing.T) {
 		AttemptNo:     1,
 		Timeout:       2 * time.Second,
 		Headers: map[string]string{
-			"X-Custom":        "val",
-			"X-Ferry-Task-ID": "spoofed",
+			"x-custom":     "val",
+			"content-type": "text/plain",
 		},
 		RawPayload: rawPayload,
 		SentAt:     sentAt,
@@ -63,6 +66,9 @@ func TestSender_PreservesRawBytesAndSignsPayload(t *testing.T) {
 	}
 	if gotTaskID != taskID.String() || gotAttempt != "1" || gotCustom != "val" || gotTS != strconv.FormatInt(sentAt.Unix(), 10) {
 		t.Fatalf("unexpected headers: task=%q attempt=%q custom=%q ts=%q", gotTaskID, gotAttempt, gotCustom, gotTS)
+	}
+	if gotContentType != "text/plain" {
+		t.Fatalf("expected explicit content-type preserved without default overwrite, got %q", gotContentType)
 	}
 	if !domain.VerifyPayloadSignature("whsec_123", gotSig, sentAt.Unix(), gotBody) {
 		t.Fatalf("signature %q failed verification", gotSig)

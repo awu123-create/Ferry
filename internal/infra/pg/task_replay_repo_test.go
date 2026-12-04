@@ -43,8 +43,8 @@ func insertTaskRow(t *testing.T, db *sql.DB, epID uuid.UUID, key, status string,
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, err = db.ExecContext(ctx, `
-		INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, headers, status, attempt, max_attempts, next_run_at, deadline_at, last_error, replay_count, created_at, updated_at, completed_at)
-		VALUES ($1, $2, $3, '\x7b7d'::bytea, 'seed', '{}'::jsonb, $4, 0, 6, $5, $6, '', 0, $7, $8, $9)
+		INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, request_sha256, headers, status, attempt, max_attempts, next_run_at, deadline_at, last_error, replay_count, created_at, updated_at, completed_at)
+		VALUES ($1, $2, $3, '\x7b7d'::bytea, 'seed', 'seed-req', '{}'::jsonb, $4, 0, 6, $5, $6, '', 0, $7, $8, $9)
 	`, id, epID, key, status, createdAt, createdAt.Add(time.Hour), createdAt, updatedAt, completedAt)
 	if err != nil {
 		t.Fatalf("insert task row %q: %v", key, err)
@@ -131,7 +131,7 @@ func TestStore_ReplayTaskAtomicityAndConcurrency(t *testing.T) {
 	if !replayed.NextRunAt.Equal(replayAt) || !replayed.DeadlineAt.Equal(replayAt.Add(2*time.Hour)) || replayed.CompletedAt != nil || replayed.LastError != "" {
 		t.Fatalf("unexpected replayed schedule: %+v", replayed)
 	}
-	if replayed.MaxAttempts != 2 || string(replayed.Payload) != `{"k":1}` || replayed.Headers["X-Env"] != "test" {
+	if replayed.MaxAttempts != 2 || string(replayed.Payload) != `{"k":1}` || replayed.Headers["x-env"] != "test" {
 		t.Fatalf("replay must keep business facts, got %+v", replayed)
 	}
 
@@ -567,15 +567,15 @@ func TestStore_ReplayDeadLettersSkipLockedAndTruncation(t *testing.T) {
 		seedCtx, cancelSeed := context.WithTimeout(ctx, 30*time.Second)
 		defer cancelSeed()
 		if _, err := raw.ExecContext(seedCtx, `
-			INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, headers, status, attempt, max_attempts, next_run_at, deadline_at, last_error, replay_count, created_at, updated_at, completed_at)
-			SELECT gen_random_uuid(), $1, 'trunc-' || g, '\x7b7d'::bytea, 'seed', '{}'::jsonb, 'DEAD_LETTER', 1, 6, now(), now() + interval '1 hour', '', 0, now() - (g || ' minutes')::interval, now() - (g || ' minutes')::interval, now() - (g || ' minutes')::interval
+			INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, request_sha256, headers, status, attempt, max_attempts, next_run_at, deadline_at, last_error, replay_count, created_at, updated_at, completed_at)
+			SELECT gen_random_uuid(), $1, 'trunc-' || g, '\x7b7d'::bytea, 'seed', 'seed-req', '{}'::jsonb, 'DEAD_LETTER', 1, 6, now(), now() + interval '1 hour', '', 0, now() - (g || ' minutes')::interval, now() - (g || ' minutes')::interval, now() - (g || ' minutes')::interval
 			FROM generate_series(1, 500) g
 		`, ep.ID); err != nil {
 			t.Fatalf("seed 500 dead letters failed: %v", err)
 		}
 		if _, err := raw.ExecContext(seedCtx, `
-			INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, headers, status, attempt, max_attempts, next_run_at, deadline_at, last_error, replay_count, created_at, updated_at, completed_at)
-			SELECT gen_random_uuid(), $1, 'trunc-dis-' || g, '\x7b7d'::bytea, 'seed', '{}'::jsonb, 'DEAD_LETTER', 1, 6, now(), now() + interval '1 hour', '', 0, now() - (g || ' minutes')::interval, now() - (g || ' minutes')::interval, now() - (g || ' minutes')::interval
+			INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, request_sha256, headers, status, attempt, max_attempts, next_run_at, deadline_at, last_error, replay_count, created_at, updated_at, completed_at)
+			SELECT gen_random_uuid(), $1, 'trunc-dis-' || g, '\x7b7d'::bytea, 'seed', 'seed-req', '{}'::jsonb, 'DEAD_LETTER', 1, 6, now(), now() + interval '1 hour', '', 0, now() - (g || ' minutes')::interval, now() - (g || ' minutes')::interval, now() - (g || ' minutes')::interval
 			FROM generate_series(1, 3) g
 		`, epDisabled.ID); err != nil {
 			t.Fatalf("seed disabled dead letters failed: %v", err)
@@ -595,8 +595,8 @@ func TestStore_ReplayDeadLettersSkipLockedAndTruncation(t *testing.T) {
 
 		// 第二组 501 条启用端点死信：第一批 500 条截断为 truncated=true，按契约不返回禁用汇总。
 		if _, err := raw.ExecContext(seedCtx, `
-			INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, headers, status, attempt, max_attempts, next_run_at, deadline_at, last_error, replay_count, created_at, updated_at, completed_at)
-			SELECT gen_random_uuid(), $1, 'trunc-b-' || g, '\x7b7d'::bytea, 'seed', '{}'::jsonb, 'DEAD_LETTER', 1, 6, now(), now() + interval '1 hour', '', 0, now() - (g || ' minutes')::interval, now() - (g || ' minutes')::interval, now() - (g || ' minutes')::interval
+			INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, request_sha256, headers, status, attempt, max_attempts, next_run_at, deadline_at, last_error, replay_count, created_at, updated_at, completed_at)
+			SELECT gen_random_uuid(), $1, 'trunc-b-' || g, '\x7b7d'::bytea, 'seed', 'seed-req', '{}'::jsonb, 'DEAD_LETTER', 1, 6, now(), now() + interval '1 hour', '', 0, now() - (g || ' minutes')::interval, now() - (g || ' minutes')::interval, now() - (g || ' minutes')::interval
 			FROM generate_series(1, 501) g
 		`, ep.ID); err != nil {
 			t.Fatalf("seed 501 dead letters failed: %v", err)
@@ -687,8 +687,8 @@ func TestStore_ReplayMigrationRoundtripAndIndexPlans(t *testing.T) {
 	seedCtx, cancelSeed := context.WithTimeout(ctx, 30*time.Second)
 	defer cancelSeed()
 	if _, err := raw.ExecContext(seedCtx, `
-		INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, headers, status, attempt, max_attempts, next_run_at, deadline_at, last_error, replay_count, created_at, updated_at, completed_at)
-		SELECT gen_random_uuid(), $1, 'hist-' || g, '\x7b7d'::bytea, 'seed', '{}'::jsonb, 'SUCCEEDED', 1, 6, now() - interval '1 hour', now() + interval '1 hour', '', 0,
+		INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, request_sha256, headers, status, attempt, max_attempts, next_run_at, deadline_at, last_error, replay_count, created_at, updated_at, completed_at)
+		SELECT gen_random_uuid(), $1, 'hist-' || g, '\x7b7d'::bytea, 'seed', 'seed-req', '{}'::jsonb, 'SUCCEEDED', 1, 6, now() - interval '1 hour', now() + interval '1 hour', '', 0,
 		       now() - ((g * 7) || ' seconds')::interval, now() - ((g * 7) || ' seconds')::interval, now() - ((g * 7) || ' seconds')::interval
 		FROM generate_series(1, 2000) g
 	`, epList.ID); err != nil {
@@ -696,8 +696,8 @@ func TestStore_ReplayMigrationRoundtripAndIndexPlans(t *testing.T) {
 	}
 	for i, epID := range []uuid.UUID{epDLQ1.ID, epDLQ2.ID, epDisabled.ID} {
 		if _, err := raw.ExecContext(seedCtx, `
-			INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, headers, status, attempt, max_attempts, next_run_at, deadline_at, last_error, replay_count, created_at, updated_at, completed_at)
-			SELECT gen_random_uuid(), $1, 'dlq-' || $2::text || '-' || g, '\x7b7d'::bytea, 'seed', '{}'::jsonb, 'DEAD_LETTER', 1, 6, now(), now() + interval '1 hour', '', 0,
+			INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, request_sha256, headers, status, attempt, max_attempts, next_run_at, deadline_at, last_error, replay_count, created_at, updated_at, completed_at)
+			SELECT gen_random_uuid(), $1, 'dlq-' || $2::text || '-' || g, '\x7b7d'::bytea, 'seed', 'seed-req', '{}'::jsonb, 'DEAD_LETTER', 1, 6, now(), now() + interval '1 hour', '', 0,
 			       now() - ((g * 11) || ' seconds')::interval, now() - ((g * 11) || ' seconds')::interval, now() - ((g * 11) || ' seconds')::interval
 			FROM generate_series(1, $3) g
 		`, epID, fmt.Sprint(i+1), 60); err != nil {

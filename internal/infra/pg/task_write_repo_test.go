@@ -3,6 +3,7 @@ package pg_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"sync"
@@ -10,8 +11,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
 
 	"github.com/awu123-create/ferry/internal/domain"
+	"github.com/awu123-create/ferry/migrations"
 )
 
 func TestStore_CreateTaskIdempotentConcurrencyAndRawByteFidelity(t *testing.T) {
@@ -79,8 +83,8 @@ func TestStore_CreateTaskIdempotentConcurrencyAndRawByteFidelity(t *testing.T) {
 	if !bytes.Equal(loaded.Payload, rawPayload) {
 		t.Fatalf("raw payload corrupted in PG: got %q want %q", loaded.Payload, rawPayload)
 	}
-	if loaded.Headers["X-Trace-ID"] != "trace-001" {
-		t.Fatalf("unexpected persisted headers: %+v", loaded.Headers)
+	if loaded.Headers["x-trace-id"] != "trace-001" {
+		t.Fatalf("expected lowercased header keys persisted, got %+v", loaded.Headers)
 	}
 
 	// 同键异载荷与同键异 header 均应返回 ErrIdempotencyConflict。
@@ -380,5 +384,210 @@ func TestStore_CancelTaskDeletesOutboxAndSerializesWithDelayedRelay(t *testing.T
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for CancelTask to unblock after relay commit")
+	}
+}
+
+// TestStore_TaskRequestSHA256MigrationRoundtrip 验证 0005 迁移往返：
+// 0004 版本写入不含 request_sha256 的存量行 -> 升级 0005 后存量行被回填为 64 位非空 hex，
+// 空字符串违反 tasks_request_sha256_nonempty_chk -> 回滚 0004 列已移除且旧格式仍可读 -> 重新 Up 恢复。
+func TestStore_TaskRequestSHA256MigrationRoundtrip(t *testing.T) {
+	env := setupIsolatedPG(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	migDB, err := sql.Open("pgx", env.dsn)
+	if err != nil {
+		t.Fatalf("open migration connection: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = migDB.Close()
+	})
+	provider, err := goose.NewProvider(goose.DialectPostgres, migDB, migrations.FS)
+	if err != nil {
+		t.Fatalf("create goose migration provider: %v", err)
+	}
+
+	// 1. 降级到 0004：tasks 表尚无 request_sha256 列，按旧格式直插存量行。
+	if _, err := provider.DownTo(ctx, 4); err != nil {
+		t.Fatalf("goose DownTo(4) failed: %v", err)
+	}
+	legacyID := uuid.Must(uuid.NewV7())
+	createdAt := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	if _, err := migDB.ExecContext(ctx, `
+		INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, headers, status, attempt, max_attempts, next_run_at, deadline_at, last_error, replay_count, created_at, updated_at, completed_at)
+		VALUES ($1, $2, 'legacy-req-1', '\x7b7d'::bytea, 'seed-sha', '{}'::jsonb, 'PENDING', 0, 6, $3, $4, '', 0, $3, $4, NULL)
+	`, legacyID, mustCreateTestEndpoint(t, env.store, "sha-migration").ID, createdAt, createdAt.Add(time.Hour)); err != nil {
+		t.Fatalf("insert legacy row at version 4 failed: %v", err)
+	}
+
+	// 2. 升级到 0005：存量行被回填为 64 位非空 hex，新行禁止空指纹。
+	if _, err := provider.UpTo(ctx, 5); err != nil {
+		t.Fatalf("goose UpTo(5) failed: %v", err)
+	}
+	var fingerprint string
+	if err := migDB.QueryRowContext(ctx, "SELECT request_sha256 FROM tasks WHERE id = $1", legacyID).Scan(&fingerprint); err != nil {
+		t.Fatalf("select backfilled request_sha256 failed: %v", err)
+	}
+	if len(fingerprint) != 64 {
+		t.Fatalf("expected 64-hex backfilled fingerprint, got %q", fingerprint)
+	}
+	for _, c := range fingerprint {
+		isDigit := c >= '0' && c <= '9'
+		isLowerHex := c >= 'a' && c <= 'f'
+		if !isDigit && !isLowerHex {
+			t.Fatalf("expected lowercase hex fingerprint, got %q", fingerprint)
+		}
+	}
+	if _, err := migDB.ExecContext(ctx, `
+		INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, request_sha256, headers, status, attempt, max_attempts, next_run_at, deadline_at, last_error, replay_count, created_at, updated_at, completed_at)
+		VALUES ($1, $2, 'legacy-empty-req', '\x7b7d'::bytea, 'seed-sha', '', '{}'::jsonb, 'PENDING', 0, 6, $3, $4, '', 0, $3, $4, NULL)
+	`, uuid.Must(uuid.NewV7()), mustCreateTestEndpoint(t, env.store, "sha-migration-2").ID, createdAt, createdAt.Add(time.Hour)); err == nil {
+		t.Fatal("expected empty request_sha256 to violate tasks_request_sha256_nonempty_chk")
+	} else if !bytes.Contains([]byte(err.Error()), []byte("tasks_request_sha256_nonempty_chk")) {
+		t.Fatalf("expected check constraint violation, got: %v", err)
+	}
+
+	// 3. 回滚到 0004：列被完整移除，旧格式存量行仍可无损读取。
+	if _, err := provider.DownTo(ctx, 4); err != nil {
+		t.Fatalf("goose DownTo(4) after UpTo(5) failed: %v", err)
+	}
+	var columnCount int
+	if err := migDB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'tasks' AND column_name = 'request_sha256'",
+	).Scan(&columnCount); err != nil {
+		t.Fatalf("query information_schema failed: %v", err)
+	}
+	if columnCount != 0 {
+		t.Fatal("expected request_sha256 column removed after DownTo(4)")
+	}
+	var legacyStatus string
+	if err := migDB.QueryRowContext(ctx, "SELECT status FROM tasks WHERE id = $1", legacyID).Scan(&legacyStatus); err != nil {
+		t.Fatalf("select legacy row after downgrade failed: %v", err)
+	}
+	if legacyStatus != "PENDING" {
+		t.Fatalf("expected legacy row still readable, got status %q", legacyStatus)
+	}
+
+	// 4. 恢复全部版本：仓库常规迁移路径回到最新态。
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatalf("goose re-Up failed: %v", err)
+	}
+}
+
+// TestStore_CreateTaskIdempotentRequestFingerprintSemantics 在真实 PG 上验证全生命周期请求指纹幂等：
+// 同 key 原样重试（即使隔数秒推进服务端时钟、headers 大小写不同）幂等返回 Created=false；
+// 修改 deliver_at、max_attempts 或 deadline_at 均返回 ErrIdempotencyConflict。
+func TestStore_CreateTaskIdempotentRequestFingerprintSemantics(t *testing.T) {
+	store := openIsolatedStore(t)
+	ctx := context.Background()
+	ep := mustCreateTestEndpoint(t, store, "fingerprint-orders")
+
+	firstAt := time.Now().UTC().Truncate(time.Microsecond)
+	first, err := domain.NewTask(domain.NewTaskParams{
+		Endpoint:       ep,
+		IdempotencyKey: "fingerprint-1",
+		RawPayload:     []byte(`{"k":1}`),
+		Headers:        map[string]string{"X-Env": "prod"},
+		MaxAttempts:    3,
+		DefaultWindow:  time.Hour,
+		Now:            firstAt,
+	})
+	if err != nil {
+		t.Fatalf("NewTask failed: %v", err)
+	}
+	if _, err := store.CreateTaskIdempotent(ctx, first); err != nil {
+		t.Fatalf("CreateTaskIdempotent failed: %v", err)
+	}
+
+	// 原样重试：服务端时钟推进 37 秒且 headers 键名大小写不同，指纹完全一致。
+	retryAt := firstAt.Add(37 * time.Second)
+	retry, err := domain.NewTask(domain.NewTaskParams{
+		Endpoint:       ep,
+		IdempotencyKey: "fingerprint-1",
+		RawPayload:     []byte(`{"k":1}`),
+		Headers:        map[string]string{"x-env": "prod"},
+		MaxAttempts:    3,
+		DefaultWindow:  time.Hour,
+		Now:            retryAt,
+	})
+	if err != nil {
+		t.Fatalf("NewTask retry failed: %v", err)
+	}
+	result, err := store.CreateTaskIdempotent(ctx, retry)
+	if err != nil {
+		t.Fatalf("expected idempotent retry to pass, got %v", err)
+	}
+	if result.Created || result.Task.ID != first.ID {
+		t.Fatalf("expected Created=false with original task %s, got %+v", first.ID, result)
+	}
+
+	deliverAt := retryAt.Add(2 * time.Hour)
+	deadlineAt := retryAt.Add(24 * time.Hour)
+	conflicts := []struct {
+		name string
+		task func() domain.Task
+	}{
+		{
+			name: "modified_deliver_at_mixing_immediate_task",
+			task: func() domain.Task {
+				task, err := domain.NewTask(domain.NewTaskParams{
+					Endpoint:       ep,
+					IdempotencyKey: "fingerprint-1",
+					RawPayload:     []byte(`{"k":1}`),
+					Headers:        map[string]string{"X-Env": "prod"},
+					DeliverAt:      &deliverAt,
+					MaxAttempts:    3,
+					DefaultWindow:  time.Hour,
+					Now:            retryAt,
+				})
+				if err != nil {
+					t.Fatalf("NewTask failed: %v", err)
+				}
+				return task
+			},
+		},
+		{
+			name: "modified_max_attempts",
+			task: func() domain.Task {
+				task, err := domain.NewTask(domain.NewTaskParams{
+					Endpoint:       ep,
+					IdempotencyKey: "fingerprint-1",
+					RawPayload:     []byte(`{"k":1}`),
+					Headers:        map[string]string{"X-Env": "prod"},
+					MaxAttempts:    4,
+					DefaultWindow:  time.Hour,
+					Now:            retryAt,
+				})
+				if err != nil {
+					t.Fatalf("NewTask failed: %v", err)
+				}
+				return task
+			},
+		},
+		{
+			name: "modified_deadline_at_mixing_default_window",
+			task: func() domain.Task {
+				task, err := domain.NewTask(domain.NewTaskParams{
+					Endpoint:       ep,
+					IdempotencyKey: "fingerprint-1",
+					RawPayload:     []byte(`{"k":1}`),
+					Headers:        map[string]string{"X-Env": "prod"},
+					MaxAttempts:    3,
+					DeadlineAt:     &deadlineAt,
+					Now:            retryAt,
+				})
+				if err != nil {
+					t.Fatalf("NewTask failed: %v", err)
+				}
+				return task
+			},
+		},
+	}
+	for _, tc := range conflicts {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := store.CreateTaskIdempotent(ctx, tc.task()); !errors.Is(err, domain.ErrIdempotencyConflict) {
+				t.Fatalf("expected ErrIdempotencyConflict, got %v", err)
+			}
+		})
 	}
 }

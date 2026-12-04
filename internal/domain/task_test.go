@@ -1,7 +1,9 @@
 package domain_test
 
 import (
+	"bytes"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -20,7 +22,8 @@ func TestNewTask_PastDeliverAtUsesNowForDefaultDeadlineAndValidatesHeaders(t *te
 		t.Fatalf("NewEndpoint failed: %v", err)
 	}
 
-	// 传入两天前的 deliver_at：默认 deadline 应以 now + DefaultWindow 算，不致一出生就过期。
+	// 传入两天前的 deliver_at：默认 deadline 应以 now + DefaultWindow 算，不致一出生就过期；
+	// 自定义 Headers 键名统一规范化为 ASCII 小写。
 	pastDeliverAt := now.Add(-48 * time.Hour)
 	task, err := domain.NewTask(domain.NewTaskParams{
 		Endpoint:       ep,
@@ -39,13 +42,22 @@ func TestNewTask_PastDeliverAtUsesNowForDefaultDeadlineAndValidatesHeaders(t *te
 	if !task.DeadlineAt.Equal(wantDeadline) {
 		t.Fatalf("expected deadline %v, got %v", wantDeadline, task.DeadlineAt)
 	}
+	if task.Headers["x-trace-id"] != "abc-123" || len(task.Headers) != 1 {
+		t.Fatalf("expected lowercased header key stored, got %+v", task.Headers)
+	}
 
-	// 非法 header 名与含 CRLF 的 header 值均应返回 ErrValidation。
+	// 非法 header 名、含 CRLF 的 header 值、保留头与大小写归并重名均应返回 ErrValidation。
 	badHeaders := []map[string]string{
 		{"": "empty-name"},
 		{"Bad Header": "space"},
 		{"X-Inject": "ok\r\nEvil: 1"},
 		{"X-Null": "a\x00b"},
+		{"Host": "evil.example.com"},
+		{"Content-Length": "0"},
+		{"Transfer-Encoding": "chunked"},
+		{"X-Ferry-Signature": "sha256=spoofed"},
+		{"X-Ferry-Task-ID": "spoofed"},
+		{"X-Trace": "1", "x-trace": "2"},
 	}
 	for _, hdrs := range badHeaders {
 		_, err := domain.NewTask(domain.NewTaskParams{
@@ -60,10 +72,14 @@ func TestNewTask_PastDeliverAtUsesNowForDefaultDeadlineAndValidatesHeaders(t *te
 		if !errors.Is(err, domain.ErrValidation) {
 			t.Fatalf("expected ErrValidation for headers %v, got %v", hdrs, err)
 		}
+		var valErr domain.ValidationError
+		if !errors.As(err, &valErr) || valErr.Field != "headers" {
+			t.Fatalf("expected ValidationError on headers, got %v", err)
+		}
 	}
 }
 
-func TestTask_VerifyIdempotentReplayChecksHeaders(t *testing.T) {
+func TestTask_VerifyIdempotentReplayChecksRequestFingerprint(t *testing.T) {
 	now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
 	ep, err := domain.NewEndpoint(domain.NewEndpointParams{
 		Name:      "orders",
@@ -73,11 +89,158 @@ func TestTask_VerifyIdempotentReplayChecksHeaders(t *testing.T) {
 		t.Fatalf("NewEndpoint failed: %v", err)
 	}
 
+	newTask := func(key string, mutate func(*domain.NewTaskParams)) domain.Task {
+		params := domain.NewTaskParams{
+			Endpoint:       ep,
+			IdempotencyKey: key,
+			RawPayload:     []byte(`{"k":1}`),
+			Headers:        map[string]string{"X-Env": "prod"},
+			MaxAttempts:    3,
+			DefaultWindow:  time.Hour,
+			Now:            now,
+		}
+		if mutate != nil {
+			mutate(&params)
+		}
+		task, err := domain.NewTask(params)
+		if err != nil {
+			t.Fatalf("NewTask(%s) failed: %v", key, err)
+		}
+		return task
+	}
+
+	existing := newTask("idem-hdr", nil)
+
+	// 大小写不同的等价 headers 与原样重试（即使隔数秒推进服务端时钟）指纹完全一致。
+	equivalent := newTask("idem-hdr", func(p *domain.NewTaskParams) {
+		p.Headers = map[string]string{"x-env": "prod"}
+		p.Now = now.Add(37 * time.Second)
+	})
+	if err := existing.VerifyIdempotentReplay(equivalent); err != nil {
+		t.Fatalf("expected equivalent retry to pass, got %v", err)
+	}
+
+	// 同一 Idempotency-Key 修改 headers、max_attempts、deliver_at、deadline_at 任一入参均视为冲突。
+	conflicts := []struct {
+		name   string
+		mutate func(*domain.NewTaskParams)
+	}{
+		{
+			name:   "different_header_value",
+			mutate: func(p *domain.NewTaskParams) { p.Headers = map[string]string{"x-env": "staging"} },
+		},
+		{
+			name:   "different_max_attempts",
+			mutate: func(p *domain.NewTaskParams) { p.MaxAttempts = 4 },
+		},
+		{
+			name: "explicit_deliver_at_mixing_immediate_task",
+			mutate: func(p *domain.NewTaskParams) {
+				deliverAt := now.Add(time.Hour)
+				p.DeliverAt = &deliverAt
+			},
+		},
+		{
+			name: "explicit_deadline_at_mixing_default_window",
+			mutate: func(p *domain.NewTaskParams) {
+				deadlineAt := now.Add(2 * time.Hour)
+				p.DeadlineAt = &deadlineAt
+			},
+		},
+	}
+	for _, tc := range conflicts {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := newTask("idem-hdr", tc.mutate)
+			if err := existing.VerifyIdempotentReplay(candidate); !errors.Is(err, domain.ErrIdempotencyConflict) {
+				t.Fatalf("expected ErrIdempotencyConflict, got %v", err)
+			}
+		})
+	}
+
+	// Endpoint 或 IdempotencyKey 不匹配时返回字段级 ValidationError，而非指纹冲突。
+	mismatch := newTask("idem-other", nil)
+	if err := existing.VerifyIdempotentReplay(mismatch); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected ErrValidation on key mismatch, got %v", err)
+	}
+
+	// 旧数据无指纹（RequestSHA256 为空）时宁可拒绝也不误判为幂等。
+	legacy := existing
+	legacy.RequestSHA256 = ""
+	if err := legacy.VerifyIdempotentReplay(equivalent); !errors.Is(err, domain.ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict for empty fingerprint, got %v", err)
+	}
+}
+
+func TestComputeRequestSHA256IsServerClockInvariant(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	deliverAt := now.Add(2 * time.Hour)
+	deadlineAt := now.Add(24 * time.Hour)
+	payloadSHA := domain.ComputePayloadSHA256([]byte(`{"k":1}`))
+	otherPayloadSHA := domain.ComputePayloadSHA256([]byte(`{"k":2}`))
+	base := domain.ComputeRequestSHA256(payloadSHA, map[string]string{"x-env": "prod"}, 6, &deliverAt, &deadlineAt)
+
+	if got := domain.ComputeRequestSHA256(payloadSHA, map[string]string{"x-env": "prod"}, 6, &deliverAt, &deadlineAt); got != base {
+		t.Fatalf("expected deterministic fingerprint, got %s vs %s", got, base)
+	}
+	if got := domain.ComputeRequestSHA256(payloadSHA, nil, 6, &deliverAt, &deadlineAt); got != domain.ComputeRequestSHA256(payloadSHA, map[string]string{}, 6, &deliverAt, &deadlineAt) {
+		t.Fatalf("expected nil and empty headers to share fingerprint, got %s", got)
+	}
+	skewed := deliverAt.Add(413 * time.Nanosecond)
+	skewedDeadline := deadlineAt.Add(97 * time.Nanosecond)
+	if got := domain.ComputeRequestSHA256(payloadSHA, map[string]string{"x-env": "prod"}, 6, &skewed, &skewedDeadline); got != base {
+		t.Fatalf("expected sub-microsecond skew to truncate, got %s vs %s", got, base)
+	}
+
+	cases := []struct {
+		name       string
+		payloadSHA string
+		headers    map[string]string
+		deliver    *time.Time
+		deadline   *time.Time
+	}{
+		{name: "nil_deliver_at", deliver: nil, deadline: &deadlineAt},
+		{name: "nil_deadline_at", deliver: &deliverAt, deadline: nil},
+		{name: "changed_payload", payloadSHA: otherPayloadSHA, deliver: &deliverAt, deadline: &deadlineAt},
+		{name: "changed_header_value", headers: map[string]string{"x-env": "staging"}, deliver: &deliverAt, deadline: &deadlineAt},
+		{name: "changed_deliver_at", deliver: ptrTime(deliverAt.Add(time.Minute)), deadline: &deadlineAt},
+		{name: "changed_deadline_at", deliver: &deliverAt, deadline: ptrTime(deadlineAt.Add(time.Minute))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sha := tc.payloadSHA
+			if sha == "" {
+				sha = payloadSHA
+			}
+			headers := tc.headers
+			if headers == nil {
+				headers = map[string]string{"x-env": "prod"}
+			}
+			if got := domain.ComputeRequestSHA256(sha, headers, 6, tc.deliver, tc.deadline); got == base {
+				t.Fatalf("expected distinct fingerprint for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestNewTask_TruncatesTimestampsToMicrosecond(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC).Add(1234 * time.Nanosecond)
+	ep, err := domain.NewEndpoint(domain.NewEndpointParams{
+		Name:      "micro-trunc",
+		TargetURL: "http://localhost:8081/webhook",
+	}, now)
+	if err != nil {
+		t.Fatalf("NewEndpoint failed: %v", err)
+	}
+	if !ep.CreatedAt.Equal(now.Truncate(time.Microsecond)) {
+		t.Fatalf("expected endpoint timestamps truncated to microsecond, got %v", ep.CreatedAt)
+	}
+
+	deliverAt := now.Add(time.Hour)
 	task, err := domain.NewTask(domain.NewTaskParams{
 		Endpoint:       ep,
-		IdempotencyKey: "idem-hdr",
-		RawPayload:     []byte(`{"k":1}`),
-		Headers:        map[string]string{"X-Env": "prod"},
+		IdempotencyKey: "micro-trunc-1",
+		RawPayload:     []byte(`{"ok":true}`),
+		DeliverAt:      &deliverAt,
 		MaxAttempts:    1,
 		DefaultWindow:  time.Hour,
 		Now:            now,
@@ -85,27 +248,22 @@ func TestTask_VerifyIdempotentReplayChecksHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewTask failed: %v", err)
 	}
-
-	if err := task.VerifyIdempotentReplay(ep.ID, "idem-hdr", task.PayloadSHA256, map[string]string{"X-Env": "prod"}); err != nil {
-		t.Fatalf("expected identical replay to pass, got %v", err)
-	}
-	if err := task.VerifyIdempotentReplay(ep.ID, "idem-hdr", task.PayloadSHA256, map[string]string{"X-Env": "staging"}); !errors.Is(err, domain.ErrIdempotencyConflict) {
-		t.Fatalf("expected ErrIdempotencyConflict on header mismatch, got %v", err)
+	want := now.Truncate(time.Microsecond)
+	if !task.CreatedAt.Equal(want) || !task.UpdatedAt.Equal(want) || !task.NextRunAt.Equal(deliverAt.Truncate(time.Microsecond)) {
+		t.Fatalf("expected task timestamps truncated to microsecond, got created=%v updated=%v next=%v", task.CreatedAt, task.UpdatedAt, task.NextRunAt)
 	}
 
-	noHdrTask, err := domain.NewTask(domain.NewTaskParams{
-		Endpoint:       ep,
-		IdempotencyKey: "idem-empty",
-		RawPayload:     []byte(`{"k":1}`),
-		MaxAttempts:    1,
-		DefaultWindow:  time.Hour,
-		Now:            now,
-	})
-	if err != nil {
-		t.Fatalf("NewTask failed: %v", err)
+	// 同一毫秒内重复 ApplyUpdate：UpdatedAt 只至少推进 1 微秒，不再残留纳秒尾差。
+	qps := 120.0
+	first := now.Add(2 * time.Microsecond)
+	if err := ep.ApplyUpdate(domain.UpdateEndpointParams{RateLimitQPS: &qps}, first); err != nil {
+		t.Fatalf("ApplyUpdate failed: %v", err)
 	}
-	if err := noHdrTask.VerifyIdempotentReplay(ep.ID, "idem-empty", noHdrTask.PayloadSHA256, nil); err != nil {
-		t.Fatalf("expected nil and empty headers to match, got %v", err)
+	if err := ep.ApplyUpdate(domain.UpdateEndpointParams{RateLimitQPS: &qps}, first); err != nil {
+		t.Fatalf("ApplyUpdate same-timestamp failed: %v", err)
+	}
+	if !ep.UpdatedAt.Equal(first.Truncate(time.Microsecond).Add(time.Microsecond)) {
+		t.Fatalf("expected colliding updated_at to advance by 1us, got %v", ep.UpdatedAt)
 	}
 }
 
@@ -547,7 +705,7 @@ func TestTask_ReplayResetsLifecycleAndValidatesGuards(t *testing.T) {
 			IdempotencyKey: "replay-1",
 			Payload:        []byte(`{"k":1}`),
 			PayloadSHA256:  domain.ComputePayloadSHA256([]byte(`{"k":1}`)),
-			Headers:        map[string]string{"X-Trace-ID": "trace-9"},
+			Headers:        map[string]string{"x-trace-id": "trace-9"},
 			Status:         domain.TaskStatusDeadLetter,
 			Attempt:        3,
 			MaxAttempts:    6,
@@ -652,7 +810,7 @@ func TestTask_ReplayResetsLifecycleAndValidatesGuards(t *testing.T) {
 			if task.LastError != "" || task.CompletedAt != nil {
 				t.Fatalf("expected last_error cleared and completed_at reset, got %+v", task)
 			}
-			if task.MaxAttempts != 6 || string(task.Payload) != `{"k":1}` || task.Headers["X-Trace-ID"] != "trace-9" || !task.CreatedAt.Equal(createdAt) {
+			if task.MaxAttempts != 6 || string(task.Payload) != `{"k":1}` || task.Headers["x-trace-id"] != "trace-9" || !task.CreatedAt.Equal(createdAt) {
 				t.Fatalf("replay must keep MaxAttempts/Payload/Headers/CreatedAt, got %+v", task)
 			}
 		})
@@ -799,4 +957,29 @@ func TestDeadLetterReplayFilter_Validate(t *testing.T) {
 
 func ptrTime(ts time.Time) *time.Time {
 	return &ts
+}
+
+// BenchmarkComputeRequestSHA256VsPayloadSHA256 量化入站意图指纹在任务创建热路径上的额外开销：
+// RequestSHA256 直接复用已计算的 PayloadSHA256，大载荷只跑一次全文 SHA-256。
+func BenchmarkComputeRequestSHA256VsPayloadSHA256(b *testing.B) {
+	deliverAt := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	deadlineAt := deliverAt.Add(time.Hour)
+	headers := map[string]string{"x-env": "prod", "x-trace-id": "trace-001"}
+	for _, size := range []int{256, 4096, 65536} {
+		payload := append([]byte(`{"k":"`), bytes.Repeat([]byte("a"), size)...)
+		payload = append(payload, '"', '}')
+		b.Run("payload_"+strconv.Itoa(size)+"_bytes", func(b *testing.B) {
+			b.Run("payload_sha256_only", func(b *testing.B) {
+				for b.Loop() {
+					_ = domain.ComputePayloadSHA256(payload)
+				}
+			})
+			b.Run("payload_plus_request_sha256", func(b *testing.B) {
+				for b.Loop() {
+					sha := domain.ComputePayloadSHA256(payload)
+					_ = domain.ComputeRequestSHA256(sha, headers, 6, &deliverAt, &deadlineAt)
+				}
+			})
+		})
+	}
 }

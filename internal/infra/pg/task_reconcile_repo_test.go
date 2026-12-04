@@ -62,15 +62,15 @@ func TestStore_ReconcileMigrationRoundtripAndPartialIndexPlan(t *testing.T) {
 	seedCtx, cancelSeed := context.WithTimeout(ctx, 30*time.Second)
 	defer cancelSeed()
 	if _, err := rawConn.ExecContext(seedCtx, `
-		INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, status, next_run_at, deadline_at)
-		SELECT gen_random_uuid(), $1, 'hist-' || g, '\x7b7d'::bytea, 'seed', 'SUCCEEDED', now() - interval '1 hour', now() + interval '1 hour'
+		INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, request_sha256, status, next_run_at, deadline_at)
+		SELECT gen_random_uuid(), $1, 'hist-' || g, '\x7b7d'::bytea, 'seed', 'seed-req', 'SUCCEEDED', now() - interval '1 hour', now() + interval '1 hour'
 		FROM generate_series(1, 1200) g
 	`, ep.ID); err != nil {
 		t.Fatalf("seed terminal history rows failed: %v", err)
 	}
 	if _, err := rawConn.ExecContext(seedCtx, `
-		INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, status, next_run_at, deadline_at)
-		SELECT gen_random_uuid(), $1, 'recon-' || g, '\x7b7d'::bytea, 'seed', 'PENDING', now() - interval '5 minutes', now() + interval '1 hour'
+		INSERT INTO tasks (id, endpoint_id, idempotency_key, payload, payload_sha256, request_sha256, status, next_run_at, deadline_at)
+		SELECT gen_random_uuid(), $1, 'recon-' || g, '\x7b7d'::bytea, 'seed', 'seed-req', 'PENDING', now() - interval '5 minutes', now() + interval '1 hour'
 		FROM generate_series(1, 5) g
 	`, ep.ID); err != nil {
 		t.Fatalf("seed overdue pending rows failed: %v", err)

@@ -101,6 +101,20 @@ func TestEndpoint_ApplyUpdateAtomic(t *testing.T) {
 	if ep.Name != "orders-v2" || ep.Enabled || !ep.UpdatedAt.Equal(updated) {
 		t.Fatalf("unexpected updated endpoint state: %+v", ep)
 	}
+
+	// 空补丁（所有字段均未提供）在入口直接拒绝，不推进 UpdatedAt 也不触发数据库 UPDATE。
+	updatedAtBefore := ep.UpdatedAt
+	emptyErr := ep.ApplyUpdate(domain.UpdateEndpointParams{}, updated.Add(time.Minute))
+	if !errors.Is(emptyErr, domain.ErrValidation) {
+		t.Fatalf("expected ErrValidation for empty PATCH body, got %v", emptyErr)
+	}
+	var emptyPatchErr domain.ValidationError
+	if !errors.As(emptyErr, &emptyPatchErr) || emptyPatchErr.Field != "body" {
+		t.Fatalf("expected ValidationError on body, got %v", emptyErr)
+	}
+	if !ep.UpdatedAt.Equal(updatedAtBefore) {
+		t.Fatalf("rejected empty PATCH must not advance updated_at, got %v want %v", ep.UpdatedAt, updatedAtBefore)
+	}
 }
 
 func TestEndpoint_SignAndVerifyRawPayload(t *testing.T) {
