@@ -115,8 +115,7 @@ func toDeliveryAttemptResponse(att domain.DeliveryAttempt) deliveryAttemptRespon
 func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	var req createTaskRequest
 	maxBody := int64(h.cfg.MaxPayloadBytes) + taskEnvelopeOverheadBytes
-	if err := decodeJSONBody(w, r, maxBody, &req); err != nil {
-		writeErrorJSON(w, http.StatusBadRequest, errCodeInvalidJSON, err.Error())
+	if !h.decodeJSONBody(w, r, maxBody, &req) {
 		return
 	}
 
@@ -128,17 +127,17 @@ func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 
 	idempotencyKey, err := resolveIdempotencyKey(r.Header.Get("Idempotency-Key"), req.IdempotencyKey)
 	if err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 
 	// JSON 语法合法性已由 decodeJSONBody 拦截；入站边界在查库前拦截缺失必填 payload 与超限字节数。
 	if len(req.Payload) == 0 {
-		h.writeDomainError(w, domain.NewValidationError("payload", "must be a non-empty valid JSON value"))
+		h.writeDomainError(w, r, domain.NewValidationError("payload", "must be a non-empty valid JSON value"))
 		return
 	}
 	if len(req.Payload) > h.cfg.MaxPayloadBytes {
-		h.writeDomainError(w, domain.NewValidationError("payload", "exceeds maximum allowed byte size"))
+		h.writeDomainError(w, r, domain.NewValidationError("payload", "exceeds maximum allowed byte size"))
 		return
 	}
 
@@ -157,7 +156,7 @@ func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		DeadlineAt:     req.DeadlineAt,
 	})
 	if err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 
@@ -178,7 +177,7 @@ func (h *Handler) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	ctx := logger.WithTaskID(r.Context(), id)
 	task, err := h.tasks.GetTask(ctx, id)
 	if err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, toTaskResponse(task))
@@ -194,7 +193,7 @@ func (h *Handler) handleListTaskAttempts(w http.ResponseWriter, r *http.Request)
 	ctx := logger.WithTaskID(r.Context(), id)
 	attempts, err := h.tasks.ListDeliveryAttempts(ctx, id)
 	if err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 	resp := make([]deliveryAttemptResponse, 0, len(attempts))
@@ -214,7 +213,7 @@ func (h *Handler) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 	ctx := logger.WithTaskID(r.Context(), id)
 	task, err := h.cancelTask(ctx, id)
 	if err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, toTaskResponse(task))
@@ -273,7 +272,7 @@ func (h *Handler) handleListTasks(w http.ResponseWriter, r *http.Request) {
 
 	tasks, err := h.tasks.ListTasks(r.Context(), filter)
 	if err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 	resp := make([]taskResponse, 0, len(tasks))
@@ -294,7 +293,7 @@ func (h *Handler) handleReplayTask(w http.ResponseWriter, r *http.Request) {
 	ctx := logger.WithTaskID(r.Context(), id)
 	task, err := h.tasks.ReplayTask(ctx, id, h.cfg.DefaultTaskWindow, h.now())
 	if err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, toTaskResponse(task))

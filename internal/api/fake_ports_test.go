@@ -41,6 +41,7 @@ type errorEnvelope struct {
 type fakeEndpointStore struct {
 	items              map[uuid.UUID]domain.Endpoint
 	onBeforeUpdate     func(id uuid.UUID)
+	onGet              func(ctx context.Context) error
 	getErr             error
 	lastGetDeadline    time.Time
 	lastGetHasDeadline bool
@@ -53,6 +54,11 @@ func (s *fakeEndpointStore) CreateEndpoint(_ context.Context, ep domain.Endpoint
 
 func (s *fakeEndpointStore) GetEndpoint(ctx context.Context, id uuid.UUID) (domain.Endpoint, error) {
 	s.lastGetDeadline, s.lastGetHasDeadline = ctx.Deadline()
+	if s.onGet != nil {
+		if err := s.onGet(ctx); err != nil {
+			return domain.Endpoint{}, err
+		}
+	}
 	if s.getErr != nil {
 		return domain.Endpoint{}, s.getErr
 	}

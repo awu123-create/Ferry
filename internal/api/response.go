@@ -57,11 +57,14 @@ func writeErrorJSON(w http.ResponseWriter, status int, code, message string) {
 	})
 }
 
-func (h *Handler) writeDomainError(w http.ResponseWriter, err error) {
+func (h *Handler) writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
 	var valErr domain.ValidationError
 	switch {
 	case errors.As(err, &valErr):
 		writeErrorJSON(w, http.StatusBadRequest, errCodeValidation, valErr.Error())
+	case errors.Is(err, context.Canceled) && r != nil && errors.Is(r.Context().Err(), context.Canceled):
+		// 客户端已主动断开连接：不再写响应与 Error 告警，仅记 Debug 日志降级保留排查线索。
+		h.log.Debug("client canceled api request", zap.Error(err))
 	case errors.Is(err, domain.ErrValidation):
 		h.writeSentinelError(w, http.StatusBadRequest, errCodeValidation, domain.ErrValidation, err)
 	case errors.Is(err, domain.ErrEndpointDisabled):

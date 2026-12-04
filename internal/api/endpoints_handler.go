@@ -63,8 +63,7 @@ func toEndpointResponse(ep domain.Endpoint) endpointResponse {
 
 func (h *Handler) handleCreateEndpoint(w http.ResponseWriter, r *http.Request) {
 	var req createEndpointRequest
-	if err := decodeJSONBody(w, r, 64<<10, &req); err != nil {
-		writeErrorJSON(w, http.StatusBadRequest, errCodeInvalidJSON, err.Error())
+	if !h.decodeJSONBody(w, r, 64<<10, &req) {
 		return
 	}
 
@@ -79,12 +78,12 @@ func (h *Handler) handleCreateEndpoint(w http.ResponseWriter, r *http.Request) {
 		Enabled:          req.Enabled,
 	}, h.now())
 	if err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 
 	if err := h.endpoints.CreateEndpoint(r.Context(), ep); err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, toEndpointResponse(ep))
@@ -93,7 +92,7 @@ func (h *Handler) handleCreateEndpoint(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleListEndpoints(w http.ResponseWriter, r *http.Request) {
 	items, err := h.endpoints.ListEndpoints(r.Context())
 	if err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 	resp := make([]endpointResponse, 0, len(items))
@@ -112,7 +111,7 @@ func (h *Handler) handleGetEndpoint(w http.ResponseWriter, r *http.Request) {
 
 	ep, err := h.endpoints.GetEndpoint(r.Context(), id)
 	if err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, toEndpointResponse(ep))
@@ -126,14 +125,13 @@ func (h *Handler) handleUpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req updateEndpointRequest
-	if err := decodeJSONBody(w, r, 64<<10, &req); err != nil {
-		writeErrorJSON(w, http.StatusBadRequest, errCodeInvalidJSON, err.Error())
+	if !h.decodeJSONBody(w, r, 64<<10, &req) {
 		return
 	}
 
 	ep, err := h.endpoints.GetEndpoint(r.Context(), id)
 	if err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 	expectedUpdatedAt := ep.UpdatedAt
@@ -148,12 +146,12 @@ func (h *Handler) handleUpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 		TimeoutMs:        req.TimeoutMs,
 		Enabled:          req.Enabled,
 	}, h.now()); err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 
 	if err := h.endpoints.UpdateEndpoint(r.Context(), ep, expectedUpdatedAt); err != nil {
-		h.writeDomainError(w, err)
+		h.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, toEndpointResponse(ep))
