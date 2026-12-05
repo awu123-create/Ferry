@@ -122,8 +122,11 @@ func (s *Store) claimAndDispatchOutbox(
 	return claimed, nil
 }
 
-// WaitForOutboxNotification 复用专用 pgx 连接监听 PostgreSQL 通道 'ferry_outbox'，
-// 直到收到通知或 ctx 取消/超时（见 docs/adr/0006-tech-stack-and-engineering-tooling.md）。
+// WaitForOutboxNotification 复用专用 pgx 连接监听 PostgreSQL 通道 'ferry_outbox'，直到收到通知或 ctx 取消/超时。
+// 空闲期间以 listenPingInterval 为周期探活：周期到点先 Ping，Ping 成功静默继续监听（不产生虚假唤醒与告警），
+// Ping 失败立即销毁死连接并返回错误，交由 OutboxRelay.runListener 重建新连接；
+// 其余连接错误同样销毁重连，确保静默被杀的后端连接在最长一个探活周期内被探知
+// （见 docs/adr/0006-tech-stack-and-engineering-tooling.md）。
 func (s *Store) WaitForOutboxNotification(ctx context.Context) error {
 	s.listenMu.Lock()
 	defer s.listenMu.Unlock()
@@ -133,16 +136,37 @@ func (s *Store) WaitForOutboxNotification(ctx context.Context) error {
 		return err
 	}
 
-	_, waitErr := pgxConn.WaitForNotification(ctx)
-	if waitErr == nil {
-		return nil
-	}
+	for {
+		waitCtx, cancelWait := context.WithTimeout(ctx, s.listenPingInterval)
+		_, waitErr := pgxConn.WaitForNotification(waitCtx)
+		cancelWait()
+		if waitErr == nil {
+			return nil
+		}
 
-	if pgxConn.IsClosed() || (!errors.Is(waitErr, context.DeadlineExceeded) && !errors.Is(waitErr, context.Canceled)) {
+		if ctx.Err() != nil {
+			// 外层调用方取消/超时：连接已死才顺手销毁，存活连接留给下次复用。
+			if pgxConn.IsClosed() {
+				s.dropOutboxListenerLocked(conn, pgxConn)
+			}
+			return ctx.Err()
+		}
+
+		if errors.Is(waitErr, context.DeadlineExceeded) {
+			// 仅内部空闲探活周期到点：Ping 校验连接仍然活着则静默继续监听。
+			pingCtx, cancelPing := context.WithTimeout(ctx, listenerPingTimeout)
+			pingErr := pgxConn.Ping(pingCtx)
+			cancelPing()
+			if pingErr == nil {
+				continue
+			}
+			s.dropOutboxListenerLocked(conn, pgxConn)
+			return fmt.Errorf("outbox listener keepalive ping failed: %w", pingErr)
+		}
+
 		s.dropOutboxListenerLocked(conn, pgxConn)
 		return fmt.Errorf("wait for outbox notification: %w", waitErr)
 	}
-	return waitErr
 }
 
 func (s *Store) ensureOutboxListenerLocked(ctx context.Context) (*sql.Conn, *pgx.Conn, error) {

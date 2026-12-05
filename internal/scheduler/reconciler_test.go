@@ -161,7 +161,7 @@ type fakeReconcileQueue struct {
 	inspectErr error
 	inspectIDs [][]uuid.UUID
 	restoreErr error
-	restored   [][]uuid.UUID
+	restored   [][]domain.ReconcileCandidate
 }
 
 func (f *fakeReconcileQueue) InspectDelayedTasks(_ context.Context, taskIDs []uuid.UUID) ([]domain.DelayedTaskState, error) {
@@ -182,20 +182,27 @@ func (f *fakeReconcileQueue) InspectDelayedTasks(_ context.Context, taskIDs []uu
 	return states, nil
 }
 
-func (f *fakeReconcileQueue) RestoreDelayedBatch(_ context.Context, taskIDs []uuid.UUID) (int, error) {
+func (f *fakeReconcileQueue) RestoreDelayedBatch(_ context.Context, candidates []domain.ReconcileCandidate) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.restoreErr != nil {
 		return 0, f.restoreErr
 	}
-	f.restored = append(f.restored, append([]uuid.UUID(nil), taskIDs...))
-	return len(taskIDs), nil
+	f.restored = append(f.restored, append([]domain.ReconcileCandidate(nil), candidates...))
+	return len(candidates), nil
 }
 
-func (f *fakeReconcileQueue) snapshotRestored() [][]uuid.UUID {
+// restoredIDs 汇总全部修复批次中的任务 ID，供按 ID 断言。
+func (f *fakeReconcileQueue) restoredIDs() []uuid.UUID {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([][]uuid.UUID(nil), f.restored...)
+	var ids []uuid.UUID
+	for _, batch := range f.restored {
+		for _, cand := range batch {
+			ids = append(ids, cand.ID)
+		}
+	}
+	return ids
 }
 
 func newTestReconciler(t *testing.T, store scheduler.ReconcileStore, queue scheduler.ReconcileQueue, cfg scheduler.ReconcilerConfig) *scheduler.Reconciler {
@@ -319,8 +326,10 @@ func TestReconciler_MultiPageCursorDrainKeepsRoundCutoffAndNoDupNoMiss(t *testin
 		t.Fatalf("expected 3 restore pages, got %d", len(queue.restored))
 	}
 	var restoredAll []uuid.UUID
-	for _, ids := range queue.restored {
-		restoredAll = append(restoredAll, ids...)
+	for _, batch := range queue.restored {
+		for _, cand := range batch {
+			restoredAll = append(restoredAll, cand.ID)
+		}
 	}
 	if len(restoredAll) != len(wantOrder) {
 		t.Fatalf("expected all %d tasks restored, got %v", len(wantOrder), restoredAll)
@@ -489,8 +498,8 @@ func TestReconciler_MissingUnlockedRestoredAndLockedSkipped(t *testing.T) {
 		t.Fatalf("expected clean nil exit, got %v", err)
 	}
 
-	restored := queue.snapshotRestored()
-	if len(restored) != 1 || len(restored[0]) != 1 || restored[0][0] != missingUnlocked.ID {
+	restored := queue.restoredIDs()
+	if len(restored) != 1 || restored[0] != missingUnlocked.ID {
 		t.Fatalf("expected only the unlocked missing task restored, got %v", restored)
 	}
 }
@@ -605,8 +614,8 @@ func TestReconciler_RoundErrorsBackOffThenRecoverAfterCleanRound(t *testing.T) {
 		t.Fatalf("expected second backoff >= ~50ms (doubled), got %v", gapAfterFail2)
 	}
 
-	restored := queue.snapshotRestored()
-	if len(restored) != 1 || len(restored[0]) != 1 || restored[0][0] != id {
+	restored := queue.restoredIDs()
+	if len(restored) != 1 || restored[0] != id {
 		t.Fatalf("expected the overdue task restored after recovery, got %v", restored)
 	}
 }
@@ -660,4 +669,123 @@ func TestReconciler_ParentCancelExitsCleanly(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for reconciler to exit after parent cancel")
 	}
+}
+
+func TestReconciler_OverdueDeadlineWakeAndOverDeadlineCollapse(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	baseRunAt := fixedNow.Add(-time.Hour)
+
+	t.Run("past_deadline_with_future_pool_score_woke_back_to_now", func(t *testing.T) {
+		// 情况 A：截止时间已过但池中排期还挂在未来：拉回 redis_now_ms 立即唤醒交 Worker 转 DEAD_LETTER。
+		cand := domain.ReconcileCandidate{
+			ID:         uuid.New(),
+			NextRunAt:  baseRunAt,
+			DeadlineAt: fixedNow.Add(-time.Minute),
+		}
+		store := &fakeReconcileStore{candidates: []domain.ReconcileCandidate{cand}, drainAfter: 1}
+		queue := &fakeReconcileQueue{states: map[uuid.UUID]domain.DelayedTaskState{
+			cand.ID: {
+				TaskID:         cand.ID,
+				InDelayedPool:  true,
+				ScoreUnixMilli: fixedNow.Add(time.Hour).UnixMilli(),
+			},
+		}}
+
+		r := newTestReconciler(t, store, queue, scheduler.ReconcilerConfig{
+			Interval:  25 * time.Millisecond,
+			Grace:     time.Hour,
+			BatchSize: 10,
+			Clock:     func() time.Time { return fixedNow },
+		})
+
+		roundDone := make(chan struct{})
+		var once sync.Once
+		store.mu.Lock()
+		store.onEmptyPage = func() { once.Do(func() { close(roundDone) }) }
+		store.mu.Unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- r.Run(ctx)
+		}()
+		select {
+		case <-roundDone:
+		case <-time.After(3 * time.Second):
+			cancel()
+			t.Fatal("timed out waiting for overdue-deadline round")
+		}
+		cancel()
+		if err := <-errCh; err != nil {
+			t.Fatalf("expected clean nil exit, got %v", err)
+		}
+
+		restored := queue.restoredIDs()
+		if len(restored) != 1 || restored[0] != cand.ID {
+			t.Fatalf("expected overdue-deadline candidate sent to repair, got %v", restored)
+		}
+		if aligns := store.snapshotAlignCalls(); len(aligns) != 0 {
+			t.Fatalf("expected no alignment for past deadline, got %+v", aligns)
+		}
+	})
+
+	t.Run("future_deadline_with_score_beyond_it_collapses_to_deadline", func(t *testing.T) {
+		// 情况 B 越界：池中排期越过未来的 DeadlineAt：分数收拢到 ceil_ms(DeadlineAt)，
+		// 同时把 PG NextRunAt 对齐到 DeadlineAt 防止到期前每轮空扫。
+		cand := domain.ReconcileCandidate{
+			ID:         uuid.New(),
+			NextRunAt:  baseRunAt,
+			DeadlineAt: fixedNow.Add(30 * time.Minute),
+		}
+		store := &fakeReconcileStore{candidates: []domain.ReconcileCandidate{cand}, drainAfter: 1}
+		queue := &fakeReconcileQueue{states: map[uuid.UUID]domain.DelayedTaskState{
+			cand.ID: {
+				TaskID:         cand.ID,
+				InDelayedPool:  true,
+				ScoreUnixMilli: cand.DeadlineAt.Add(time.Hour).UnixMilli(),
+			},
+		}}
+
+		r := newTestReconciler(t, store, queue, scheduler.ReconcilerConfig{
+			Interval:  25 * time.Millisecond,
+			Grace:     time.Hour,
+			BatchSize: 10,
+			Clock:     func() time.Time { return fixedNow },
+		})
+
+		roundDone := make(chan struct{})
+		var once sync.Once
+		store.mu.Lock()
+		store.onEmptyPage = func() { once.Do(func() { close(roundDone) }) }
+		store.mu.Unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- r.Run(ctx)
+		}()
+		select {
+		case <-roundDone:
+		case <-time.After(3 * time.Second):
+			cancel()
+			t.Fatal("timed out waiting for over-deadline collapse round")
+		}
+		cancel()
+		if err := <-errCh; err != nil {
+			t.Fatalf("expected clean nil exit, got %v", err)
+		}
+
+		restored := queue.restoredIDs()
+		if len(restored) != 1 || restored[0] != cand.ID {
+			t.Fatalf("expected over-deadline candidate sent to repair, got %v", restored)
+		}
+		aligns := store.snapshotAlignCalls()
+		if len(aligns) != 1 || len(aligns[0].items) != 1 {
+			t.Fatalf("expected 1 alignment moving next_run_at to deadline, got %+v", aligns)
+		}
+		item := aligns[0].items[0]
+		if item.ID != cand.ID || !item.ExpectedNextRunAt.Equal(cand.NextRunAt) || !item.NewNextRunAt.Equal(cand.DeadlineAt) {
+			t.Fatalf("unexpected collapse alignment payload: %+v", item)
+		}
+	})
 }

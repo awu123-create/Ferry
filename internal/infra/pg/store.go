@@ -17,11 +17,20 @@ import (
 
 // Store 封装 PostgreSQL 持久化所需的 GORM 句柄与底层 sql.DB 连接池。
 type Store struct {
-	db         *gorm.DB
-	sqlDB      *sql.DB
-	listenMu   sync.Mutex
-	listenConn *sql.Conn
+	db                 *gorm.DB
+	sqlDB              *sql.DB
+	listenMu           sync.Mutex
+	listenConn         *sql.Conn
+	listenPingInterval time.Duration
 }
+
+const (
+	// defaultListenerPingInterval 定义 Outbox LISTEN 专用连接的周期空闲探活间隔；
+	// 空闲期间周期 Ping 防止连接被中间层静默掐断后长时间无感知。
+	defaultListenerPingInterval = 30 * time.Second
+	// listenerPingTimeout 限制单次探活 Ping 的等待上限。
+	listenerPingTimeout = 5 * time.Second
+)
 
 // Open 通过 GORM 连接 PostgreSQL、配置连接池参数并校验连通性。
 func Open(ctx context.Context, dsn string, gormLog gormlogger.Interface) (*Store, error) {
@@ -51,7 +60,11 @@ func Open(ctx context.Context, dsn string, gormLog gormlogger.Interface) (*Store
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
 
-	return &Store{db: db, sqlDB: sqlDB}, nil
+	return &Store{
+		db:                 db,
+		sqlDB:              sqlDB,
+		listenPingInterval: defaultListenerPingInterval,
+	}, nil
 }
 
 // RunMigrations 将内嵌的 Goose SQL 迁移脚本应用到 PostgreSQL。

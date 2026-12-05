@@ -3,6 +3,7 @@ package worker_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -135,7 +136,7 @@ func TestWorker_ProcessDeliveryNonRetryablePreDisabledAndLockContention(t *testi
 		}
 	})
 
-	t.Run("lock_contention_defers_and_fails_without_ack", func(t *testing.T) {
+	t.Run("lock_contention_defers_and_transient_error_still_acks", func(t *testing.T) {
 		ep, task := mustNewTaskFixture(t, true)
 		stream := newFakeReadyStream()
 		tasks := newFakeTaskStore()
@@ -163,13 +164,14 @@ func TestWorker_ProcessDeliveryNonRetryablePreDisabledAndLockContention(t *testi
 			t.Fatalf("expected DeferContendedTask called with fallback=%v, got %+v", fallbackDelay, delayed.contended)
 		}
 
-		// 写 Redis 失败时必须返回错误且不确认消费位移。
+		// 非停机写 Redis 失败：错误原样上抛供 Worker.Run 打 Error 日志，同时 Ack 释放队头水位，
+		// 防止整条分区提交水位冻死（任务由 PG Reconciler 60s 兜底补回）。
 		delayed.deferErr = errors.New("redis down")
 		if err := w.ProcessDelivery(context.Background(), stream.newDelivery(task.ID)); err == nil {
 			t.Fatal("expected error when DeferContendedTask fails")
 		}
-		if len(stream.acked) != 1 {
-			t.Fatalf("expected no ack when DeferContendedTask fails, acked=%d", len(stream.acked))
+		if len(stream.acked) != 2 {
+			t.Fatalf("expected 2 acks (contention + failed defer) to release watermark, acked=%d", len(stream.acked))
 		}
 	})
 
@@ -247,13 +249,13 @@ func TestWorker_ProcessDeliveryNonRetryablePreDisabledAndLockContention(t *testi
 			t.Fatalf("expected lock held during ScheduleDelayed and released before Ack, heldDuring=%v heldAtAck=%v heldAfter=%v", delayed.lockHeldOnSchedule, lockHeldAtAck, locker.isHeld(task.ID))
 		}
 
-		// 早到写回延迟池失败时必须返回错误且不 Ack。
+		// 早到写回延迟池失败：错误原样上抛并 Ack 释放队头水位，任务交由 PG Reconciler 兜底补回。
 		delayed.scheduleErr = errors.New("redis down")
 		if err := w.ProcessDelivery(context.Background(), stream.newDelivery(task.ID)); err == nil {
 			t.Fatal("expected error when ScheduleDelayed fails on early arrival")
 		}
-		if len(stream.acked) != 1 {
-			t.Fatalf("expected no ack when ScheduleDelayed fails, acked=%d", len(stream.acked))
+		if len(stream.acked) != 2 {
+			t.Fatalf("expected 2 acks after transient ScheduleDelayed failure, acked=%d", len(stream.acked))
 		}
 	})
 }
@@ -493,8 +495,8 @@ func TestWorker_ProcessDeliveryReleaseLockOrderingAndFailureHandling(t *testing.
 		})
 	}
 
-	// 2. 真正的业务步骤（如 GetTask）先报错，同时 defer 放锁也失败时：保留原始业务错误且绝不 Ack。
-	t.Run("primary_error_preserved_and_not_acked_when_defer_unlock_also_fails", func(t *testing.T) {
+	// 2. 真正的业务步骤（如 GetTask）先报错，同时 defer 放锁也失败时：保留原始业务错误并 Ack 释放水位。
+	t.Run("primary_error_preserved_and_acked_when_defer_unlock_also_fails", func(t *testing.T) {
 		core, logs := observer.New(zapcore.WarnLevel)
 		primaryErr := errors.New("pg connection reset")
 		stream := newFakeReadyStream()
@@ -514,11 +516,23 @@ func TestWorker_ProcessDeliveryReleaseLockOrderingAndFailureHandling(t *testing.
 		if !errors.Is(err, primaryErr) {
 			t.Fatalf("expected primary GetTask error preserved, got %v", err)
 		}
-		if len(stream.acked) != 0 || locker.releaseAttempts != 1 {
-			t.Fatalf("expected 0 acks and 1 defer unlock attempt, acked=%d attempts=%d", len(stream.acked), locker.releaseAttempts)
+		if len(stream.acked) != 1 || locker.releaseAttempts != 1 {
+			t.Fatalf("expected 1 ack releasing watermark and 1 defer unlock attempt, acked=%d attempts=%d", len(stream.acked), locker.releaseAttempts)
 		}
 		if logs.FilterMessage("release execution lock failed; lock will expire by TTL").Len() != 1 {
 			t.Fatalf("expected 1 Warn log for defer unlock failure, got %d entries", logs.Len())
+		}
+
+		// 停机排空取消（ctx 已取消）下同样的报错：不 Ack，保留未提交位移交由 Kafka 重平衡重投。
+		shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
+		cancelShutdown()
+		tasks.getErr = errors.New("pg gone during drain")
+		err = w.ProcessDelivery(shutdownCtx, stream.newDelivery(uuid.New()))
+		if err == nil || !strings.Contains(err.Error(), "pg gone during drain") {
+			t.Fatalf("expected primary GetTask error preserved on shutdown cancel, got %v", err)
+		}
+		if len(stream.acked) != 1 {
+			t.Fatalf("expected no additional ack on shutdown-cancelled failure, acked=%d", len(stream.acked))
 		}
 	})
 

@@ -55,13 +55,13 @@ func (p BackoffPolicy) Validate() error {
 // computeRetryDelay 计算第 attemptNo 次失败投递后的再调度等待时长（attemptNo 从 1 起计）。
 // unitRand 为 [0, 1) 均匀随机数，生产调用方传入 rand.Float64()，测试传入固定值验证精确上下界。
 //
-// 优先采用下游 429/503 携带的合法 Retry-After 提示：先封顶到 MaxRetryAfter 再向上叠加
-// [0, min(hint*ratio, jitter_cap)) 正向零头且不做二次封顶，避免大量触顶任务被削平到同一毫秒碰撞。
+// 优先采用下游 429/503 携带的合法 Retry-After 提示（nil 以外的任意值含 0 均生效）：先封顶到 MaxRetryAfter
+// 再向上叠加 [0, min(hint*ratio, jitter_cap)) 正向零头且不做二次封顶，避免大量触顶任务被削平到同一毫秒碰撞。
 // 其余可重试故障走标准指数退避：先按 Cap 封顶标称值再叠加 [-maxJitter, +maxJitter) 双向均衡零头，
 // 防止同批失败任务在同一时刻扎堆重试，同时保证零头不会把档位整体推过下一个标称值太远。
 func computeRetryDelay(result DeliveryResult, attemptNo int, policy BackoffPolicy, unitRand float64) time.Duration {
-	if (result.HTTPStatus == httpStatusTooManyRequests || result.HTTPStatus == httpStatusServiceUnavailable) && result.RetryAfter > 0 {
-		hint := min(result.RetryAfter, MaxRetryAfter)
+	if (result.HTTPStatus == httpStatusTooManyRequests || result.HTTPStatus == httpStatusServiceUnavailable) && result.RetryAfter != nil {
+		hint := min(max(*result.RetryAfter, 0), MaxRetryAfter)
 		maxJitter := min(float64(hint)*policy.JitterRatio, float64(policy.JitterCap))
 		return hint + time.Duration(unitRand*maxJitter)
 	}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -197,15 +198,16 @@ func TestSender_DoesNotFollowRedirectsAndTreats2xxBodyReadErrorAsSuccess(t *test
 func TestSender_RetryAfterParsingCoversFormatsAndBounds(t *testing.T) {
 	sender := httpclient.NewSender(1024)
 	cases := []struct {
-		name        string
-		header      string
-		wantNonZero bool
-		check       func(t *testing.T, got time.Duration)
+		name     string
+		header   string
+		wantNil  bool
+		wantZero bool
+		check    func(t *testing.T, got time.Duration)
 	}{
 		{
-			name:        "429_positive_seconds",
-			header:      "3",
-			wantNonZero: true,
+			name:     "429_positive_seconds",
+			header:   "3",
+			wantZero: false,
 			check: func(t *testing.T, got time.Duration) {
 				t.Helper()
 				if got <= 2*time.Second || got > 3*time.Second {
@@ -214,9 +216,9 @@ func TestSender_RetryAfterParsingCoversFormatsAndBounds(t *testing.T) {
 			},
 		},
 		{
-			name:        "503_positive_seconds",
-			header:      "2",
-			wantNonZero: true,
+			name:     "503_positive_seconds",
+			header:   "2",
+			wantZero: false,
 			check: func(t *testing.T, got time.Duration) {
 				t.Helper()
 				if got <= time.Second || got > 2*time.Second {
@@ -225,9 +227,9 @@ func TestSender_RetryAfterParsingCoversFormatsAndBounds(t *testing.T) {
 			},
 		},
 		{
-			name:        "seconds_above_3600_capped",
-			header:      "7200",
-			wantNonZero: true,
+			name:     "seconds_above_3600_capped",
+			header:   "7200",
+			wantZero: false,
 			check: func(t *testing.T, got time.Duration) {
 				t.Helper()
 				if got <= 59*time.Minute || got > time.Hour {
@@ -236,9 +238,9 @@ func TestSender_RetryAfterParsingCoversFormatsAndBounds(t *testing.T) {
 			},
 		},
 		{
-			name:        "huge_int64_no_overflow",
-			header:      "9223372036854775807",
-			wantNonZero: true,
+			name:     "huge_int64_no_overflow",
+			header:   "9223372036854775807",
+			wantZero: false,
 			check: func(t *testing.T, got time.Duration) {
 				t.Helper()
 				if got <= 59*time.Minute || got > time.Hour {
@@ -247,28 +249,36 @@ func TestSender_RetryAfterParsingCoversFormatsAndBounds(t *testing.T) {
 			},
 		},
 		{
-			name:   "overflow_int64_ignored",
-			header: "9223372036854775808",
+			// RFC 9110 单值语法的 "0" 合法：读体耗时后剩余为 0，返回非 nil 零等待提示。
+			name:     "zero_seconds_yields_zero_wait_hint",
+			header:   "0",
+			wantZero: true,
 		},
 		{
-			name:   "zero_seconds_ignored",
-			header: "0",
+			name:    "negative_seconds_ignored",
+			header:  "-1",
+			wantNil: true,
 		},
 		{
-			name:   "negative_seconds_ignored",
-			header: "-1",
+			name:    "signed_seconds_ignored",
+			header:  "+1",
+			wantNil: true,
 		},
 		{
-			name:   "signed_seconds_ignored",
-			header: "+1",
+			name:    "fractional_seconds_ignored",
+			header:  "1.5",
+			wantNil: true,
 		},
 		{
-			name:   "fractional_seconds_ignored",
-			header: "1.5",
+			name:    "blank_header_ignored",
+			header:  "  ",
+			wantNil: true,
 		},
 		{
-			name:   "blank_header_ignored",
-			header: "  ",
+			// 超出 int64 上限：strconv.ParseInt 溢出按非法头忽略，回退指数退避。
+			name:    "overflow_int64_returns_nil",
+			header:  "9223372036854775808",
+			wantNil: true,
 		},
 	}
 
@@ -277,14 +287,23 @@ func TestSender_RetryAfterParsingCoversFormatsAndBounds(t *testing.T) {
 			res := retryAfterProbe(t, sender, http.StatusTooManyRequests, func(h http.Header) {
 				h.Set("Retry-After", tc.header)
 			})
-			if tc.wantNonZero && res.RetryAfter <= 0 {
-				t.Fatalf("expected positive RetryAfter for header %q, got %v", tc.header, res.RetryAfter)
+			if tc.wantNil {
+				if res.RetryAfter != nil {
+					t.Fatalf("expected nil RetryAfter for header %q, got %v", tc.header, *res.RetryAfter)
+				}
+				return
 			}
-			if !tc.wantNonZero && res.RetryAfter != 0 {
-				t.Fatalf("expected zero RetryAfter for header %q, got %v", tc.header, res.RetryAfter)
+			if res.RetryAfter == nil {
+				t.Fatalf("expected non-nil RetryAfter for header %q, got nil", tc.header)
 			}
-			if tc.check != nil && tc.wantNonZero {
-				tc.check(t, res.RetryAfter)
+			if tc.wantZero {
+				if *res.RetryAfter != 0 {
+					t.Fatalf("expected non-nil zero RetryAfter for header %q, got %v", tc.header, *res.RetryAfter)
+				}
+				return
+			}
+			if tc.check != nil {
+				tc.check(t, *res.RetryAfter)
 			}
 		})
 	}
@@ -294,7 +313,7 @@ func TestSender_RetryAfterParsingCoversFormatsAndBounds(t *testing.T) {
 		res := retryAfterProbe(t, sender, http.StatusTooManyRequests, func(h http.Header) {
 			h.Set("Retry-After", target.Format(http.TimeFormat))
 		})
-		if res.RetryAfter <= 2*time.Second || res.RetryAfter > 3*time.Second {
+		if res.RetryAfter == nil || *res.RetryAfter <= 2*time.Second || *res.RetryAfter > 3*time.Second {
 			t.Fatalf("expected IMF-fixdate remaining wait in (2s, 3s], got %v", res.RetryAfter)
 		}
 	})
@@ -304,7 +323,7 @@ func TestSender_RetryAfterParsingCoversFormatsAndBounds(t *testing.T) {
 		res := retryAfterProbe(t, sender, http.StatusTooManyRequests, func(h http.Header) {
 			h.Set("Retry-After", target.Format(time.RFC850))
 		})
-		if res.RetryAfter <= 2*time.Second || res.RetryAfter > 3*time.Second {
+		if res.RetryAfter == nil || *res.RetryAfter <= 2*time.Second || *res.RetryAfter > 3*time.Second {
 			t.Fatalf("expected RFC850 remaining wait in (2s, 3s], got %v", res.RetryAfter)
 		}
 	})
@@ -314,7 +333,7 @@ func TestSender_RetryAfterParsingCoversFormatsAndBounds(t *testing.T) {
 		res := retryAfterProbe(t, sender, http.StatusTooManyRequests, func(h http.Header) {
 			h.Set("Retry-After", target.Format(time.ANSIC))
 		})
-		if res.RetryAfter <= 2*time.Second || res.RetryAfter > 3*time.Second {
+		if res.RetryAfter == nil || *res.RetryAfter <= 2*time.Second || *res.RetryAfter > 3*time.Second {
 			t.Fatalf("expected ANSI C remaining wait in (2s, 3s], got %v", res.RetryAfter)
 		}
 	})
@@ -324,18 +343,18 @@ func TestSender_RetryAfterParsingCoversFormatsAndBounds(t *testing.T) {
 		res := retryAfterProbe(t, sender, http.StatusServiceUnavailable, func(h http.Header) {
 			h.Set("Retry-After", target.Format(http.TimeFormat))
 		})
-		if res.RetryAfter <= 59*time.Minute || res.RetryAfter > time.Hour {
+		if res.RetryAfter == nil || *res.RetryAfter <= 59*time.Minute || *res.RetryAfter > time.Hour {
 			t.Fatalf("expected date-based hint capped to 1h, got %v", res.RetryAfter)
 		}
 	})
 
-	t.Run("past_date_returns_zero", func(t *testing.T) {
+	t.Run("past_date_returns_zero_wait_hint", func(t *testing.T) {
 		target := time.Now().UTC().Add(-time.Minute)
 		res := retryAfterProbe(t, sender, http.StatusTooManyRequests, func(h http.Header) {
 			h.Set("Retry-After", target.Format(http.TimeFormat))
 		})
-		if res.RetryAfter != 0 {
-			t.Fatalf("expected zero RetryAfter for past date, got %v", res.RetryAfter)
+		if res.RetryAfter == nil || *res.RetryAfter != 0 {
+			t.Fatalf("expected non-nil zero RetryAfter for past date, got %v", res.RetryAfter)
 		}
 	})
 
@@ -344,8 +363,8 @@ func TestSender_RetryAfterParsingCoversFormatsAndBounds(t *testing.T) {
 			h.Add("Retry-After", "5")
 			h.Add("Retry-After", "9")
 		})
-		if res.RetryAfter != 0 {
-			t.Fatalf("expected zero RetryAfter for conflicting multi-value header, got %v", res.RetryAfter)
+		if res.RetryAfter != nil {
+			t.Fatalf("expected nil RetryAfter for conflicting multi-value header, got %v", *res.RetryAfter)
 		}
 	})
 
@@ -354,8 +373,8 @@ func TestSender_RetryAfterParsingCoversFormatsAndBounds(t *testing.T) {
 			res := retryAfterProbe(t, sender, status, func(h http.Header) {
 				h.Set("Retry-After", "30")
 			})
-			if res.RetryAfter != 0 {
-				t.Fatalf("expected zero RetryAfter for status %d, got %v", status, res.RetryAfter)
+			if res.RetryAfter != nil {
+				t.Fatalf("expected nil RetryAfter for status %d, got %v", status, *res.RetryAfter)
 			}
 		}
 	})
@@ -363,15 +382,19 @@ func TestSender_RetryAfterParsingCoversFormatsAndBounds(t *testing.T) {
 	t.Run("slow_body_read_deducts_elapsed_time", func(t *testing.T) {
 		res := slowRetryAfterProbe(t, sender, http.StatusTooManyRequests, "2", 400*time.Millisecond)
 		// 目标 2s 扣掉约 400ms 读体耗时后应落在 (1s, 2s)，证明耗时确实被扣减。
-		if res.RetryAfter <= time.Second || res.RetryAfter > 2*time.Second {
+		if res.RetryAfter == nil || *res.RetryAfter <= time.Second || *res.RetryAfter > 2*time.Second {
 			t.Fatalf("expected body-read time deducted from 2s hint, got %v", res.RetryAfter)
+		}
+		// DurationMs 覆盖响应体读取耗时：应不低于 400ms 的慢读体时间。
+		if res.DurationMs < 400 {
+			t.Fatalf("expected DurationMs to cover slow body read (>= 400ms), got %d", res.DurationMs)
 		}
 	})
 
 	t.Run("slow_body_read_expires_hint_returns_zero", func(t *testing.T) {
 		res := slowRetryAfterProbe(t, sender, http.StatusTooManyRequests, "1", 1500*time.Millisecond)
-		if res.RetryAfter != 0 {
-			t.Fatalf("expected zero RetryAfter after hint expired during body read, got %v", res.RetryAfter)
+		if res.RetryAfter == nil || *res.RetryAfter != 0 {
+			t.Fatalf("expected non-nil zero RetryAfter after hint expired during body read, got %v", res.RetryAfter)
 		}
 	})
 }
@@ -442,6 +465,120 @@ func TestSender_NonStandardStatusClassification(t *testing.T) {
 			})
 			if res.ErrorKind != tc.wantKind || !strings.HasSuffix(res.ErrorMessage, tc.wantSuffix) {
 				t.Fatalf("status %d: expected kind=%s msg suffix=%q, got kind=%s msg=%q", tc.status, tc.wantKind, tc.wantSuffix, res.ErrorKind, res.ErrorMessage)
+			}
+		})
+	}
+}
+
+func TestSender_ResponseSnippetUTF8BoundaryAndNULSanitization(t *testing.T) {
+	chinese := "中" // 3 字节多字节字符
+	emoji := "😀"   // 4 字节多字节字符
+
+	cases := []struct {
+		name string
+		body []byte
+		// wantLen 断言清洗后的片段字节长度（残缺前缀被丢弃、U+FFFD 替换后）。
+		wantLen int
+		check   func(t *testing.T, snippet string)
+	}{
+		{
+			// 1023 个 ASCII + 3 字节中文共 1026 字节：截断劈断第 1024 边界处的中文首字节，尾部残缺前缀直接丢弃。
+			name:    "three_byte_chinese_split_at_1024_boundary",
+			body:    append([]byte(strings.Repeat("a", 1023)), []byte(chinese)...),
+			wantLen: 1023,
+			check: func(t *testing.T, snippet string) {
+				t.Helper()
+				if strings.Contains(snippet, chinese) {
+					t.Fatal("expected split Chinese rune dropped, not kept half-encoded")
+				}
+			},
+		},
+		{
+			// 1022 个 ASCII + 4 字节 emoji 共 1026 字节：截断留下 2 字节残缺前缀，同样整体丢弃。
+			name:    "four_byte_emoji_split_at_1024_boundary",
+			body:    append([]byte(strings.Repeat("b", 1022)), []byte(emoji)...),
+			wantLen: 1022,
+			check: func(t *testing.T, snippet string) {
+				t.Helper()
+				if strings.Contains(snippet, emoji) {
+					t.Fatal("expected split emoji rune dropped, not kept half-encoded")
+				}
+			},
+		},
+		{
+			// PostgreSQL TEXT 严禁 0x00：中间 NUL 必须被替换为 U+FFFD 且不残留任何 NUL 字节。
+			name:    "nul_byte_replaced",
+			body:    []byte("ab\x00cd\x00\x00ef"),
+			wantLen: len("ab\uFFFDcd\uFFFD\uFFFDef"),
+			check: func(t *testing.T, snippet string) {
+				t.Helper()
+				if strings.ContainsRune(snippet, 0) {
+					t.Fatal("expected no NUL byte left in snippet")
+				}
+				if snippet != "ab\uFFFDcd\uFFFD\uFFFDef" {
+					t.Fatalf("expected NUL replaced by U+FFFD, got %q", snippet)
+				}
+			},
+		},
+		{
+			// 中间出现的非法非 UTF-8 字节同样替换为 U+FFFD，且替换后总字节数仍 <= 1024；
+			// 后续替换不足以容纳时停止清洗，绝不超出上限。
+			name:    "invalid_middle_bytes_replaced",
+			body:    append([]byte(strings.Repeat("c", 1020)), 0xFF, 0xFE),
+			wantLen: 1023,
+			check: func(t *testing.T, snippet string) {
+				t.Helper()
+				if !strings.HasSuffix(snippet, "\uFFFD") {
+					t.Fatalf("expected trailing invalid byte replaced by U+FFFD, got %q", snippet[len(snippet)-8:])
+				}
+			},
+		},
+		{
+			// 纯 ASCII 超长响应：精确截到 1024 字节，无残缺前缀需要丢弃。
+			name:    "ascii_truncated_to_exact_limit",
+			body:    []byte(strings.Repeat("d", 2000)),
+			wantLen: 1024,
+			check: func(t *testing.T, snippet string) {
+				t.Helper()
+				if snippet != strings.Repeat("d", 1024) {
+					t.Fatalf("expected exact 1024 ASCII bytes, got len=%d", len(snippet))
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write(tc.body)
+			}))
+			defer srv.Close()
+
+			sender := httpclient.NewSender(1024)
+			res := sender.Send(context.Background(), domain.DeliveryRequest{
+				TaskID:      uuid.New(),
+				EndpointURL: srv.URL,
+				AttemptNo:   1,
+				Timeout:     3 * time.Second,
+			})
+			if res.ErrorKind != domain.AttemptErrorHTTP4xx {
+				t.Fatalf("expected 400 classification, got %+v", res)
+			}
+			if !utf8.ValidString(res.ResponseSnippet) {
+				t.Fatalf("expected snippet to be 100%% valid UTF-8, got %q", res.ResponseSnippet)
+			}
+			if strings.ContainsRune(res.ResponseSnippet, 0) {
+				t.Fatal("expected snippet free of NUL bytes")
+			}
+			if len(res.ResponseSnippet) != tc.wantLen {
+				t.Fatalf("expected snippet length %d, got %d (%q)", tc.wantLen, len(res.ResponseSnippet), res.ResponseSnippet[:min(64, len(res.ResponseSnippet))])
+			}
+			if len(res.ResponseSnippet) > 1024 {
+				t.Fatalf("snippet exceeds max bytes: %d", len(res.ResponseSnippet))
+			}
+			if tc.check != nil {
+				tc.check(t, res.ResponseSnippet)
 			}
 		})
 	}

@@ -102,7 +102,8 @@ func TestReconciliation_RestoreDelayedBatchUsesRedisTimeAndNXSemantics(t *testin
 	if restored, err := client.RestoreDelayedBatch(ctx, nil); err != nil || restored != 0 {
 		t.Fatalf("expected (0, nil) for empty input, got (%d, %v)", restored, err)
 	}
-	if _, err := client.RestoreDelayedBatch(ctx, []uuid.UUID{uuid.Nil}); err == nil {
+	nilCand := domain.ReconcileCandidate{ID: uuid.Nil, DeadlineAt: time.Now().UTC().Add(time.Hour)}
+	if _, err := client.RestoreDelayedBatch(ctx, []domain.ReconcileCandidate{nilCand}); err == nil {
 		t.Fatal("expected error for nil task id")
 	}
 
@@ -110,6 +111,8 @@ func TestReconciliation_RestoreDelayedBatchUsesRedisTimeAndNXSemantics(t *testin
 	presentID := uuid.New()
 	lockedID := uuid.New()
 	cancelledID := uuid.New()
+	// 全部候选的 DeadlineAt 落在未来一小时：脚本对已入池的候选只做 NX / 租约拦截语义验证。
+	futureDeadline := time.Now().UTC().Add(time.Hour)
 
 	// 池中已有正式排期：NX 不得覆盖，且其匹配的有效租约登记必须原样保留。
 	presentScore := redisNow(t, client).Add(30 * time.Second).Truncate(time.Millisecond).UnixMilli()
@@ -154,7 +157,12 @@ func TestReconciliation_RestoreDelayedBatchUsesRedisTimeAndNXSemantics(t *testin
 	}
 
 	beforeMs := redisNow(t, client).UnixMilli()
-	restored, err := client.RestoreDelayedBatch(ctx, []uuid.UUID{missingID, presentID, lockedID, cancelledID})
+	restored, err := client.RestoreDelayedBatch(ctx, []domain.ReconcileCandidate{
+		{ID: missingID, DeadlineAt: futureDeadline},
+		{ID: presentID, DeadlineAt: futureDeadline},
+		{ID: lockedID, DeadlineAt: futureDeadline},
+		{ID: cancelledID, DeadlineAt: futureDeadline},
+	})
 	if err != nil {
 		t.Fatalf("RestoreDelayedBatch failed: %v", err)
 	}
@@ -194,5 +202,101 @@ func TestReconciliation_RestoreDelayedBatchUsesRedisTimeAndNXSemantics(t *testin
 	}
 	if _, err := redis.RawClient(client).HGet(ctx, "ferry:delayed:lease", cancelledID.String()).Result(); !errors.Is(err, goredis.Nil) {
 		t.Fatalf("expected cancelled lease residue cleaned, got err=%v", err)
+	}
+}
+
+func TestReconciliation_RestoreDelayedBatchCollapsesOverdueAndOverDeadlineSchedules(t *testing.T) {
+	client := openCleanDelayedRedis(t)
+	ctx := context.Background()
+	now := redisNow(t, client)
+
+	// 情况 A：截止时间已过但池中排期还挂在未来 -> 拉回 redis_now_ms 立即唤醒。
+	pastDeadlineID := uuid.New()
+	pastDeadlineCand := domain.ReconcileCandidate{
+		ID:         pastDeadlineID,
+		NextRunAt:  now.Add(-time.Hour),
+		DeadlineAt: now.Add(-time.Minute),
+	}
+	pastDeadlineScore := now.Add(time.Hour).Truncate(time.Millisecond).UnixMilli()
+
+	// 情况 B：截止时间未到但池中排期越过了它 -> 收拢到 ceil_ms(DeadlineAt)，绝不提前拉到 now。
+	futureDeadlineID := uuid.New()
+	futureDeadlineCand := domain.ReconcileCandidate{
+		ID:         futureDeadlineID,
+		NextRunAt:  now.Add(-time.Hour),
+		DeadlineAt: now.Add(30 * time.Minute),
+	}
+	futureDeadlineMs := domain.CeilUnixMilli(futureDeadlineCand.DeadlineAt)
+	futureOverrunScore := futureDeadlineCand.DeadlineAt.Add(time.Hour).Truncate(time.Millisecond).UnixMilli()
+
+	// 活跃转发租约与池中分数同毫秒：任务正在 Forwarder 手上，收拢必须跳过。
+	leasedID := uuid.New()
+	leasedCand := domain.ReconcileCandidate{
+		ID:         leasedID,
+		NextRunAt:  now.Add(-time.Hour),
+		DeadlineAt: now.Add(-time.Minute),
+	}
+	leasedScore := now.Add(time.Hour).Truncate(time.Millisecond).UnixMilli()
+
+	// 已等于收拢目标的分数不重复改写，不计入修复条数。
+	alignedID := uuid.New()
+	alignedCand := domain.ReconcileCandidate{
+		ID:         alignedID,
+		NextRunAt:  now.Add(-time.Hour),
+		DeadlineAt: futureDeadlineCand.DeadlineAt,
+	}
+	alignedScore := futureDeadlineMs
+
+	if err := redis.RawClient(client).ZAdd(ctx, "ferry:delayed", goredis.Z{
+		Score:  float64(pastDeadlineScore),
+		Member: pastDeadlineID.String(),
+	}, goredis.Z{
+		Score:  float64(futureOverrunScore),
+		Member: futureDeadlineID.String(),
+	}, goredis.Z{
+		Score:  float64(leasedScore),
+		Member: leasedID.String(),
+	}, goredis.Z{
+		Score:  float64(alignedScore),
+		Member: alignedID.String(),
+	}).Err(); err != nil {
+		t.Fatalf("seed ferry:delayed failed: %v", err)
+	}
+	if err := redis.RawClient(client).HSet(ctx, "ferry:delayed:lease", leasedID.String(), leasedScore).Err(); err != nil {
+		t.Fatalf("seed active lease failed: %v", err)
+	}
+
+	beforeMs := redisNow(t, client).UnixMilli()
+	restored, err := client.RestoreDelayedBatch(ctx, []domain.ReconcileCandidate{
+		pastDeadlineCand, futureDeadlineCand, leasedCand, alignedCand,
+	})
+	if err != nil {
+		t.Fatalf("RestoreDelayedBatch failed: %v", err)
+	}
+	if restored != 2 {
+		t.Fatalf("expected exactly 2 repaired tasks (overdue wake + over-deadline collapse), got %d", restored)
+	}
+
+	gotPast, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", pastDeadlineID.String()).Result()
+	if err != nil {
+		t.Fatalf("expected overdue task still in pool, got err=%v", err)
+	}
+	if delta := int64(gotPast) - beforeMs; delta < 0 || delta > 2000 {
+		t.Fatalf("expected overdue schedule pulled back to redis now, got delta=%dms", delta)
+	}
+
+	gotFuture, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", futureDeadlineID.String()).Result()
+	if err != nil || int64(gotFuture) != futureDeadlineMs {
+		t.Fatalf("expected over-deadline schedule collapsed to ceil_ms(deadline)=%d, got %v err=%v", futureDeadlineMs, gotFuture, err)
+	}
+
+	gotLeased, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", leasedID.String()).Result()
+	if err != nil || int64(gotLeased) != leasedScore {
+		t.Fatalf("expected leased schedule preserved (%d), got %v err=%v", leasedScore, gotLeased, err)
+	}
+
+	gotAligned, err := redis.RawClient(client).ZScore(ctx, "ferry:delayed", alignedID.String()).Result()
+	if err != nil || int64(gotAligned) != alignedScore {
+		t.Fatalf("expected already-collapsed schedule untouched (%d), got %v err=%v", alignedScore, gotAligned, err)
 	}
 }

@@ -72,9 +72,10 @@ type DeliveryResult struct {
 	ErrorKind       AttemptErrorKind
 	ErrorMessage    string
 	ResponseSnippet string
-	// RetryAfter 仅在 429/503 响应携带合法单值 Retry-After 头时携带扣减读响应体耗时后的剩余等待时长；
-	// 0 表示无头、状态码不符、格式非法或已过期，此时退回标准指数退避。仅在进程内传递，不落库也不进 REST DTO。
-	RetryAfter time.Duration
+	// RetryAfter 仅在 429/503 响应携带符合 RFC 9110 单值语法的 Retry-After 头时携带扣减读响应体耗时后的剩余等待时长；
+	// nil 表示无头、状态码不符或格式非法，此时退回标准指数退避；指向 0 表示合法提示已耗尽，应零等待立即重排。
+	// 仅在进程内传递，不落库也不进 REST DTO。
+	RetryAfter *time.Duration
 }
 
 // ReadyDelivery 表示从就绪流拉取到的单条待投递任务句柄；处理完毕后调用 Ack 推进确认水位。

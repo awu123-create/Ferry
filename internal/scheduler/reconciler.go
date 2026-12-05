@@ -27,8 +27,10 @@ type ReconcilerConfig struct {
 }
 
 // Reconciler 周期性以 PG 在途任务账本为唯一真相核验 Redis 延迟池：
-// 池中排期晚于 PG NextRunAt 时向后对齐持久化排期防止头部饿死；
-// 已遗失且无活跃 Execution Lock 的任务按 Redis 当前时间 ZADD NX 补回延迟池交由 Forwarder 转发
+// 池中排期晚于 PG NextRunAt 且仍在 Deadline 内时向后对齐持久化排期防止头部饿死；
+// 已遗失且无活跃 Execution Lock 的任务按 Redis 当前时间 ZADD NX 补回延迟池交由 Forwarder 转发；
+// 池中排期越过 DeadlineAt 时按 Redis 当前时间与 ceil_ms(DeadlineAt) 收拢分数——
+// 截止已过立即唤醒交 Worker 转 DEAD_LETTER (TTL_EXPIRED)，截止未到收拢到期点绝不提前误发 HTTP
 // （见 docs/adr/0003-redis-zset-lease-and-pg-reconciler.md 与
 // docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
 type Reconciler struct {
@@ -191,32 +193,52 @@ func (r *Reconciler) reconcilePage(
 	}
 
 	var alignments []domain.TaskNextRunAlignment
-	var missingIDs []uuid.UUID
+	var repairCandidates []domain.ReconcileCandidate
 	for i, cand := range candidates {
 		state := states[i]
 		if state.InDelayedPool {
-			// 池中已排正式时间：仅当排期确实晚于 PG NextRunAt（亚毫秒向上取整后比较）、
-			// 无活跃转发租约、无执行锁，且新时间仍在 Deadline 内时才向后对齐。
+			// 池中已排正式时间：有活跃转发租约或执行锁时说明任务正在别的节点手上，留给下一轮。
 			if state.ScheduleLeaseActive || state.ExecutionLocked {
 				continue
 			}
+			now := r.now()
+			newRunAt := time.UnixMilli(state.ScoreUnixMilli).UTC()
+			if !now.Before(cand.DeadlineAt) {
+				// 情况 A（截止时间已过）：池中排期还挂在未来的话，拉回 redis_now_ms 立即唤醒，
+				// 交 Worker 在 Step B 转入 DEAD_LETTER (TTL_EXPIRED)；已到期的排期由 Forwarder 正常捞出。
+				if state.ScoreUnixMilli > now.UnixMilli() {
+					repairCandidates = append(repairCandidates, cand)
+				}
+				continue
+			}
+			// 情况 B（截止时间未到）：仅当排期确实晚于 PG NextRunAt（亚毫秒向上取整后比较）才处理。
 			if state.ScoreUnixMilli <= domain.CeilUnixMilli(cand.NextRunAt) {
 				continue
 			}
-			newRunAt := time.UnixMilli(state.ScoreUnixMilli).UTC()
-			if !newRunAt.Before(cand.DeadlineAt) {
+			if newRunAt.Before(cand.DeadlineAt) {
+				// 新时间仍在 Deadline 内：仅向后对齐持久化排期，不覆盖池中分数。
+				alignments = append(alignments, domain.TaskNextRunAlignment{
+					ID:                cand.ID,
+					ExpectedNextRunAt: cand.NextRunAt,
+					NewNextRunAt:      newRunAt,
+				})
 				continue
 			}
-			alignments = append(alignments, domain.TaskNextRunAlignment{
-				ID:                cand.ID,
-				ExpectedNextRunAt: cand.NextRunAt,
-				NewNextRunAt:      newRunAt,
-			})
+			// 池中排期越过了未来的 DeadlineAt：把 Redis 分数收拢到 ceil_ms(DeadlineAt)，
+			// 绝不提前拉到 now 误发 HTTP；同时把 PG NextRunAt 对齐到 DeadlineAt，防止到期前每轮空扫。
+			repairCandidates = append(repairCandidates, cand)
+			if cand.NextRunAt.Before(cand.DeadlineAt) {
+				alignments = append(alignments, domain.TaskNextRunAlignment{
+					ID:                cand.ID,
+					ExpectedNextRunAt: cand.NextRunAt,
+					NewNextRunAt:      cand.DeadlineAt,
+				})
+			}
 			continue
 		}
 		// 池中已遗失：仍持有活跃 Execution Lock 的任务正在别的节点手上，留给下一轮。
 		if !state.ExecutionLocked {
-			missingIDs = append(missingIDs, cand.ID)
+			repairCandidates = append(repairCandidates, cand)
 		}
 	}
 
@@ -227,8 +249,8 @@ func (r *Reconciler) reconcilePage(
 		}
 		aligned = n
 	}
-	if len(missingIDs) > 0 {
-		n, restoreErr := r.queue.RestoreDelayedBatch(ctx, missingIDs)
+	if len(repairCandidates) > 0 {
+		n, restoreErr := r.queue.RestoreDelayedBatch(ctx, repairCandidates)
 		if restoreErr != nil {
 			return 0, 0, last, false, fmt.Errorf("restore delayed tasks: %w", restoreErr)
 		}
