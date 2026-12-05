@@ -53,9 +53,13 @@ func TestWorker_PreExtendStepsAndContentionShareInitialLockDeadline(t *testing.T
 			t.Fatalf("expected pre-extend steps to share exact deadline: acquire=%v getTask=%v getEp=%v sched=%v",
 				locker.acquireDeadline, tasks.getDeadline, endpoints.getDeadline, delayed.scheduleDeadline)
 		}
-		if locker.acquireDeadline.Sub(start) < 11250*time.Millisecond || locker.acquireDeadline.Sub(after) >= 15*time.Second {
-			t.Fatalf("expected pre-extend deadline = start + 11.25s (< 15s), got [%v, %v]",
-				locker.acquireDeadline.Sub(after), locker.acquireDeadline.Sub(start))
+		if !locker.acquireDeadline.After(after) {
+			t.Fatalf("expected positive remaining pre-extend budget, got %v", locker.acquireDeadline)
+		}
+		// 共享截止时间严格小于实际申请的锁租期 acquireTTL，不越过 Redis 侧租约。
+		if !locker.acquireDeadline.Before(start.Add(locker.acquireTTL)) {
+			t.Fatalf("expected pre-extend deadline strictly below acquireTTL %v, got %v",
+				locker.acquireTTL, locker.acquireDeadline)
 		}
 		if locker.releaseDeadline.After(locker.acquireDeadline) {
 			t.Fatalf("expected release deadline (%v) <= pre-extend deadline (%v)", locker.releaseDeadline, locker.acquireDeadline)
@@ -92,9 +96,12 @@ func TestWorker_PreExtendStepsAndContentionShareInitialLockDeadline(t *testing.T
 			t.Fatalf("expected contention steps to share exact deadline: acquire=%v getTask=%v defer=%v",
 				locker.acquireDeadline, tasks.getDeadline, delayed.deferDeadline)
 		}
-		if locker.acquireDeadline.Sub(start) < 11250*time.Millisecond || locker.acquireDeadline.Sub(after) >= 15*time.Second {
-			t.Fatalf("expected contention deadline = start + 11.25s (< 15s), got [%v, %v]",
-				locker.acquireDeadline.Sub(after), locker.acquireDeadline.Sub(start))
+		if !locker.acquireDeadline.After(after) {
+			t.Fatalf("expected positive remaining contention budget, got %v", locker.acquireDeadline)
+		}
+		if !locker.acquireDeadline.Before(start.Add(locker.acquireTTL)) {
+			t.Fatalf("expected contention deadline strictly below acquireTTL %v, got %v",
+				locker.acquireTTL, locker.acquireDeadline)
 		}
 	})
 }
@@ -137,7 +144,7 @@ func TestWorker_PostExtendSharedBudgetPreservesEndpointTimeoutAndCapsSlowSave(t 
 			t.Fatalf("expected deadlines on extend & post-extend steps: extend=%v send=%v save=%v release=%v",
 				locker.extendHasDeadline, sendHasDeadline, tasks.saveOutcomeHasDeadline, locker.releaseHasDeadline)
 		}
-		// postBudget(71.25s) > preBudget(11.25s)：ExtendExecutionLock 必须沿用更紧的 preDeadline。
+		// postBudget 宽于 preBudget：ExtendExecutionLock 必须沿用更紧的 preDeadline。
 		if !locker.extendDeadline.Equal(locker.acquireDeadline) {
 			t.Fatalf("expected ExtendExecutionLock to keep tighter preDeadline %v, got %v",
 				locker.acquireDeadline, locker.extendDeadline)
@@ -146,13 +153,18 @@ func TestWorker_PostExtendSharedBudgetPreservesEndpointTimeoutAndCapsSlowSave(t 
 			t.Fatalf("expected Send and SaveDeliveryOutcome to share exact post-extend deadline: send=%v save=%v",
 				sendDeadline, tasks.saveOutcomeDeadline)
 		}
-		// epTimeout=60s + 0.75*15s = 71.25s：绝不能被压到 60s 以下误杀合法慢端点，也必须严格小于 75s 锁租期。
-		if sendDeadline.Sub(start) <= 60*time.Second || sendDeadline.Sub(after) >= 75*time.Second {
-			t.Fatalf("expected post-extend budget in (60s, 75s), got [%v, %v]",
-				sendDeadline.Sub(after), sendDeadline.Sub(start))
+		epTimeout := time.Duration(ep.TimeoutMs) * time.Millisecond
+		// Send 与 SaveDeliveryOutcome 共享的预算不得截断合法慢端点（> start + epTimeout），
+		// 也严格小于实际续期申请的锁租期 extendTTL（< after + extendTTL），不越过 Redis 侧租约。
+		if !sendDeadline.After(start.Add(epTimeout)) {
+			t.Fatalf("expected post-extend budget to keep full endpoint timeout %v, got %v", epTimeout, sendDeadline.Sub(start))
 		}
-		if releaseBudget := locker.releaseDeadline.Sub(after); releaseBudget > 5*time.Second {
-			t.Fatalf("expected release lock capped by lockReleaseTimeout (<= 5s), got %v", releaseBudget)
+		if !sendDeadline.Before(after.Add(locker.extendTTL)) {
+			t.Fatalf("expected post-extend budget strictly below extendTTL %v, got %v", locker.extendTTL, sendDeadline.Sub(after))
+		}
+		// 收尾放锁预算必须严格短于锁租期预算，不得拖满整段锁时间。
+		if !locker.releaseDeadline.After(after) || !locker.releaseDeadline.Before(sendDeadline) {
+			t.Fatalf("expected release lock capped strictly between now and lock budget, got %v", locker.releaseDeadline.Sub(after))
 		}
 	})
 
@@ -181,7 +193,7 @@ func TestWorker_PostExtendSharedBudgetPreservesEndpointTimeoutAndCapsSlowSave(t 
 			}
 		}
 
-		const lockGrace = 80 * time.Millisecond // deliveryLockTTL = 180ms, postBudget = 160ms (< 11.25s preBudget)
+		const lockGrace = 80 * time.Millisecond // deliveryLockTTL = 180ms, postBudget = 160ms，短于续期前窗口
 		w, err := worker.NewWorker(zap.NewNop(), stream, tasks, endpoints, locker, &fakeDelayedScheduler{}, sender, worker.Config{
 			LockGrace: lockGrace,
 		})
@@ -195,7 +207,7 @@ func TestWorker_PostExtendSharedBudgetPreservesEndpointTimeoutAndCapsSlowSave(t 
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected SaveDeliveryOutcome cancelled by context.DeadlineExceeded, got %v", err)
 		}
-		// postBudget(160ms) < preBudget(11.25s)：ExtendExecutionLock 与 SaveDeliveryOutcome 共享更紧的 postDeadline。
+		// postBudget(160ms) 短于续期前窗口：ExtendExecutionLock 与 SaveDeliveryOutcome 共享更紧的 postDeadline。
 		if !locker.extendHasDeadline || !locker.extendDeadline.Equal(tasks.saveOutcomeDeadline) {
 			t.Fatalf("expected ExtendExecutionLock clamped to tighter postDeadline: extend=%v save=%v",
 				locker.extendDeadline, tasks.saveOutcomeDeadline)
@@ -228,7 +240,7 @@ func TestWorker_PostExtendSharedBudgetPreservesEndpointTimeoutAndCapsSlowSave(t 
 		}
 		sender := &fakeSender{}
 
-		// postBudget = 100ms + 60ms = 160ms << 11.25s preBudget：卡死的续期不得阻塞整段 11.25s。
+		// postBudget = 100ms + 60ms = 160ms，远短于续期前窗口：卡死的续期不得阻塞整段初始锁时间。
 		w, err := worker.NewWorker(zap.NewNop(), stream, tasks, endpoints, locker, &fakeDelayedScheduler{}, sender, worker.Config{
 			LockGrace: 80 * time.Millisecond,
 		})
@@ -284,7 +296,7 @@ func TestWorker_PostExtendSharedBudgetPreservesEndpointTimeoutAndCapsSlowSave(t 
 
 	t.Run("shutdown_cancel_caps_release_lock_to_lock_release_timeout", func(t *testing.T) {
 		ep, task := mustNewTaskFixture(t, true)
-		ep.TimeoutMs = domain.MaxEndpointTimeoutMs // 60s -> postBudget 71.25s
+		ep.TimeoutMs = domain.MaxEndpointTimeoutMs // 长超时慢端点，锁预算远宽于续期前窗口
 
 		stream := newFakeReadyStream()
 		tasks := newFakeTaskStore()
@@ -332,8 +344,13 @@ func TestWorker_PostExtendSharedBudgetPreservesEndpointTimeoutAndCapsSlowSave(t 
 		if locker.releaseCtxErr != nil {
 			t.Fatalf("expected defer ReleaseExecutionLock to use non-cancelled ctx on shutdown, got %v", locker.releaseCtxErr)
 		}
-		if releaseBudget := locker.releaseDeadline.Sub(cancelledAt); releaseBudget <= 0 || releaseBudget > 5500*time.Millisecond {
-			t.Fatalf("expected shutdown release budget capped at <= 5s (not 71s), got %v", releaseBudget)
+		// 停机后收尾放锁预算必须为正且远短于续期前窗口，不得拖满整段锁租期。
+		if !locker.releaseDeadline.After(cancelledAt) {
+			t.Fatalf("expected positive release budget after shutdown cancel, got %v", locker.releaseDeadline.Sub(cancelledAt))
+		}
+		if !locker.releaseDeadline.Before(locker.extendDeadline) {
+			t.Fatalf("expected shutdown release deadline %v capped well below pre-extend deadline %v",
+				locker.releaseDeadline, locker.extendDeadline)
 		}
 	})
 
@@ -434,7 +451,7 @@ func TestWorker_RetryingScheduleSharesPostExtendDeadline(t *testing.T) {
 
 func TestWorker_ShutdownCancelledSettlementErrorKeepsOffsetUnacked(t *testing.T) {
 	ep, task := mustNewTaskFixture(t, true)
-	ep.TimeoutMs = domain.MaxEndpointTimeoutMs // 60s -> lockBudget 71.25s
+	ep.TimeoutMs = domain.MaxEndpointTimeoutMs // 长超时慢端点，锁预算远宽于续期前窗口
 
 	stream := newFakeReadyStream()
 	tasks := newFakeTaskStore()

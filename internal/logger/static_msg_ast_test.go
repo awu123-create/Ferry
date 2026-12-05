@@ -142,6 +142,44 @@ func f(l L, dyn string) {
 			wantCount: 2,
 			wantSub:   "Check message must be a non-empty static string",
 		},
+		{
+			name: "sensitive_zap_field_keys_intercepted",
+			files: map[string]string{
+				"run.go": `package sample
+import "go.uber.org/zap"
+func f(log *zap.Logger, s string, b []byte) {
+	log.Info("static message",
+		zap.String("signing_secret", s),
+		zap.String("DSN", s),
+		zap.ByteString("password", b),
+		zap.Any("authorization", s),
+		zap.Binary("raw_payload", b),
+		zap.String("redis_password", s),
+		zap.String("payload", s),
+	)
+}
+`,
+			},
+			wantCount: 7,
+			wantSub:   "sensitive log field key",
+		},
+		{
+			name: "sanitized_digest_and_metadata_keys_allowed",
+			files: map[string]string{
+				"run.go": `package sample
+import "go.uber.org/zap"
+func f(log *zap.Logger, s string, n int) {
+	log.Info("static message",
+		zap.String("payload_sha256", s),
+		zap.String("max_payload_bytes", s),
+		zap.String("task_id", s),
+		zap.Int("attempt", n),
+	)
+}
+`,
+			},
+			wantCount: 0,
+		},
 	}
 
 	for _, tc := range cases {
@@ -162,6 +200,23 @@ func f(l L, dyn string) {
 			}
 		})
 	}
+}
+
+// sensitiveLogFieldKeys 列出严禁直接作为结构化日志键名输出的敏感字段：
+// 大小写不敏感精确匹配；脱敏摘要或元数据键（如 payload_sha256、max_payload_bytes）不在其列。
+var sensitiveLogFieldKeys = map[string]struct{}{
+	"signing_secret": {},
+	"dsn":            {},
+	"password":       {},
+	"redis_password": {},
+	"authorization":  {},
+	"payload":        {},
+	"raw_payload":    {},
+}
+
+func isSensitiveLogFieldKey(key string) bool {
+	_, sensitive := sensitiveLogFieldKeys[strings.ToLower(strings.TrimSpace(key))]
+	return sensitive
 }
 
 func checkStaticLogCallsInTree(t *testing.T, root string) []string {
@@ -204,7 +259,7 @@ func checkStaticLogCallsInTree(t *testing.T, root string) []string {
 
 			ast.Inspect(file, func(n ast.Node) bool {
 				if sel, isSel := n.(*ast.SelectorExpr); isSel && sel.Sel.Name == "Sugar" {
-					if pkgIdent, isIdent := sel.X.(*ast.Ident); !isIdent || pkgIdent.Obj != nil || !importedPkgs[pkgIdent.Name] {
+					if pkgIdent, isIdent := sel.X.(*ast.Ident); !isIdent || pkgIdent.Obj != nil || importedPkgs[pkgIdent.Name] == "" {
 						pos := fset.Position(sel.Pos())
 						violations = append(violations, pos.String()+": Sugar logger is forbidden; use structured zap.Field")
 						return true
@@ -218,8 +273,15 @@ func checkStaticLogCallsInTree(t *testing.T, root string) []string {
 				if !ok {
 					return true
 				}
-				// 未被局部变量遮蔽的包级函数调用（如 zap.Error(err)、http.Error(...)）不是 Logger 方法调用。
-				if pkgIdent, isIdent := sel.X.(*ast.Ident); isIdent && pkgIdent.Obj == nil && importedPkgs[pkgIdent.Name] {
+				// 未被局部变量遮蔽的包级函数调用（如 zap.Error(err)、http.Error(...)）不是 Logger 方法调用；
+				// 但 zap.* 字段构造器的第 1 个静态字符串参数是日志键名，必须先过敏感键拦截。
+				if pkgIdent, isIdent := sel.X.(*ast.Ident); isIdent && pkgIdent.Obj == nil && importedPkgs[pkgIdent.Name] != "" {
+					if importedPkgs[pkgIdent.Name] == "go.uber.org/zap" && len(call.Args) > 0 {
+						if key, keyOK := evalStaticString(call.Args[0], pkgConsts, map[string]bool{}); keyOK && isSensitiveLogFieldKey(key) {
+							pos := fset.Position(call.Args[0].Pos())
+							violations = append(violations, pos.String()+": sensitive log field key "+strconv.Quote(key)+" must not be logged directly; use a sanitized digest or metadata key instead")
+						}
+					}
 					return true
 				}
 
@@ -279,8 +341,8 @@ func collectTopLevelConstExprs(file *ast.File, out map[string]ast.Expr) {
 	}
 }
 
-func collectImportedPkgNames(file *ast.File) map[string]bool {
-	out := make(map[string]bool, len(file.Imports))
+func collectImportedPkgNames(file *ast.File) map[string]string {
+	out := make(map[string]string, len(file.Imports))
 	for _, imp := range file.Imports {
 		pkgPath, err := strconv.Unquote(imp.Path.Value)
 		if err != nil {
@@ -293,7 +355,7 @@ func collectImportedPkgNames(file *ast.File) map[string]bool {
 			}
 			localName = imp.Name.Name
 		}
-		out[localName] = true
+		out[localName] = pkgPath
 	}
 	return out
 }

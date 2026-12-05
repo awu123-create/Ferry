@@ -97,8 +97,7 @@ func (s *Store) SavePreDeliveryDeadLetter(
 }
 
 // SaveDeliveryOutcome 在单次 PostgreSQL 事务中追加 DeliveryAttempt 审计流水，
-// 并按复合乐观锁条件迁移 Task 状态
-// （见 docs/adr/0007-tactical-ddd-and-deep-module-seams.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
+// 并按复合乐观锁条件迁移 Task 状态。
 func (s *Store) SaveDeliveryOutcome(
 	ctx context.Context,
 	expectedReplayCount, expectedAttempt int,
@@ -137,8 +136,7 @@ func (s *Store) SaveDeliveryOutcome(
 }
 
 // CancelTask 在调用方已经拿到 Redis Execution Lock 的前提下，
-// 在同一个 PostgreSQL 事务里把还没结束的 Task（PENDING 或 RETRYING）改成 CANCELLED，并顺手删掉还没发走的 outbox 记录
-// （见 docs/adr/0007-tactical-ddd-and-deep-module-seams.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
+// 在同一个 PostgreSQL 事务里把还没结束的 Task（PENDING 或 RETRYING）改成 CANCELLED，并顺手删掉还没发走的 outbox 记录。
 func (s *Store) CancelTask(ctx context.Context, taskID uuid.UUID, now time.Time) (domain.Task, error) {
 	// PG TIMESTAMPTZ 只有微秒精度：统一截断到微秒，消除内存纳秒时间落库往返后的亚微秒漂移。
 	ts := now.UTC().Truncate(time.Microsecond)

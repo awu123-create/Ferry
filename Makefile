@@ -1,6 +1,6 @@
 SHELL := /usr/bin/env bash
 
-.PHONY: setup-hooks fmt fmt-check check-adr check-scripts lint test test-integration build up down migrate verify-m1 verify-m2
+.PHONY: setup-hooks fmt fmt-check check-scripts lint test test-integration build up down migrate verify
 
 GOLANGCI_LINT ?= golangci-lint
 SHELLCHECK ?= shellcheck
@@ -20,9 +20,6 @@ fmt-check:
 		printf "Files need gofmt:\n%s\n" "$$unformatted"; \
 		exit 1; \
 	fi
-
-check-adr:
-	./scripts/check_adr.sh
 
 check-scripts:
 	SHELLCHECK="$(SHELLCHECK)" ./scripts/check_scripts.sh
@@ -50,8 +47,5 @@ down:
 migrate:
 	go run ./cmd/ferry-server -migrate-only
 
-verify-m1:
-	./scripts/verify_m1.sh
-
-verify-m2:
-	./scripts/verify_m2.sh
+verify:
+	./scripts/verify.sh

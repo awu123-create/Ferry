@@ -320,7 +320,7 @@ func NewTask(params NewTaskParams) (Task, error) {
 
 // VerifyIdempotentReplay 校验重复提交的请求是否与已持久化 Task 的入站意图一致。
 //
-// 契约要求（见 docs/adr/0004-endpoint-flow-control-and-three-layer-idempotency.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）：
+// 契约要求：
 //   - 先校验 EndpointID 与 IdempotencyKey 匹配；
 //   - 再比对 RequestSHA256 入站意图指纹：指纹覆盖原始载荷、小写规范化 Headers、max_attempts、
 //     deliver_at 与 deadline_at，且完全不含服务端 Now——原样重试（即使隔数秒）幂等返回 nil，
@@ -337,7 +337,7 @@ func (t Task) VerifyIdempotentReplay(candidate Task) error {
 
 // EvaluatePreDelivery 在 Worker 真正发起 HTTP 请求前，检查当前 Task 能不能投递。
 //
-// 判定顺序（见 docs/adr/0007-tactical-ddd-and-deep-module-seams.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）：
+// 判定顺序：
 //   - 已经处于终态（成功/死信/取消）：返回 AlreadyFinal = true，直接跳过。
 //   - 还没到执行时间：预约任务和重试任务严格要求 now >= NextRunAt；立即任务允许最多 1s 的机器时间误差，
 //     不满足时返回 EarlyArrival = true，交回延迟池等待。
@@ -382,11 +382,13 @@ func (t Task) isScheduledOrDeferred() bool {
 // RecordOutcome 对出站 DeliveryResult 进行分级，演进 Task 状态并生成只追加 DeliveryAttempt 记录，
 // 再按 backoff 策略计算 RETRYING 档位的 NextRunAt。
 //
-// 契约要求（见 docs/adr/0005-state-machine-dlq-replay-and-observability-boundary.md、docs/adr/0007-tactical-ddd-and-deep-module-seams.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）：
+// 契约要求：
 //   - 要求 t.Status.IsActive()（否则返回 ErrValidation）且 backoff.Validate() 通过。
 //   - 递增 Attempt（attemptNo = t.Attempt + 1）并构造包含 TaskID、ReplayCount、AttemptNo 等字段的 DeliveryAttempt。
 //   - HTTP 2xx：迁移至 SUCCEEDED；即使请求在 DeadlineAt 前发出、返回时已越过 DeadlineAt，仍按实际结果记 SUCCEEDED。
-//   - 3xx 重定向、不可重试 4xx 与非标准状态码（HTTP_UNEXPECTED）：直接迁移至 DEAD_LETTER，不触发熔断可重试计数。
+//   - 3xx 重定向、不可重试 4xx 与非标准状态码：直接迁移至 DEAD_LETTER，不触发熔断可重试计数。
+//     非标准状态码（<200 或 >=600）在 DeliveryAttempt.ErrorKind 记为 HTTP_UNEXPECTED，
+//     对应 tasks.last_error 终态原因记为 UNEXPECTED_HTTP_STATUS，勿混写。
 //   - 可重试故障（超时、网络、408、429、5xx）：设置 CircuitRetryable = true 并按以下优先级结算：
 //     1. Attempt >= MaxAttempts：记 MAX_ATTEMPTS_EXHAUSTED（优先于 Deadline 检查）；
 //     2. 当前已越过 DeadlineAt：记 TTL_EXPIRED；
@@ -475,7 +477,7 @@ func (t *Task) RecordOutcome(result DeliveryResult, backoff BackoffPolicy, now t
 
 // Cancel 将处于非终态（PENDING 或 RETRYING）的 Task 迁移为 CANCELLED。
 //
-// 契约要求（见 docs/adr/0007-tactical-ddd-and-deep-module-seams.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）：
+// 契约要求：
 //   - 若 t.Status.IsTerminal()：返回 ErrTaskNotCancellable。
 //   - 设置 Status = TaskStatusCancelled、CompletedAt = &now、UpdatedAt = now.UTC()。
 func (t *Task) Cancel(now time.Time) error {

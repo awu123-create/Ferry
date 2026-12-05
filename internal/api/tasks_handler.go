@@ -339,8 +339,7 @@ func (h *Handler) createTask(ctx context.Context, input createTaskInput) (domain
 	return h.tasks.CreateTaskIdempotent(ctx, task)
 }
 
-// cancelTask 先抢占 Execution Lock，在 PostgreSQL 中原子取消非终态 Task 后顺带清理延迟池成员
-// （详见 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
+// cancelTask 先抢占 Execution Lock，在 PostgreSQL 中原子取消非终态 Task 后顺带清理延迟池成员。
 // 整条持锁链路（抢锁、PG 取消、延迟池清理、放锁）共享同一严格小于 CancelLockTTL 的截止时间，
 // 防止多步独立超时叠加越过锁租期；PG 取消提交后即使客户端断开，收尾仍可在剩余锁内截止时间完成。
 func (h *Handler) cancelTask(ctx context.Context, taskID uuid.UUID) (domain.Task, error) {

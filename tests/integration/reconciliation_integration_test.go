@@ -9,39 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
-
 	"github.com/awu123-create/ferry/internal/domain"
 	"github.com/awu123-create/ferry/internal/scheduler"
 )
-
-// snapshotTask 读取任务的持久化快照（状态、尝试计数与完成时间），用于对照终态是否分毫未动。
-func (h *flowHarness) snapshotTask(id uuid.UUID) domain.Task {
-	h.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	task, err := h.pgStore.GetTask(ctx, id)
-	if err != nil {
-		h.t.Fatalf("GetTask(%s) failed: %v", id, err)
-	}
-	return task
-}
-
-func assertTaskSnapshotUnchanged(t *testing.T, name string, snap, cur domain.Task) {
-	t.Helper()
-	if cur.Status != snap.Status {
-		t.Fatalf("%s status changed: got %s want %s", name, cur.Status, snap.Status)
-	}
-	if cur.Attempt != snap.Attempt {
-		t.Fatalf("%s attempt changed: got %d want %d", name, cur.Attempt, snap.Attempt)
-	}
-	if (snap.CompletedAt == nil) != (cur.CompletedAt == nil) {
-		t.Fatalf("%s completed_at presence changed: snap=%v cur=%v", name, snap.CompletedAt, cur.CompletedAt)
-	}
-	if snap.CompletedAt != nil && !cur.CompletedAt.Equal(*snap.CompletedAt) {
-		t.Fatalf("%s completed_at changed: got %v want %v", name, cur.CompletedAt, snap.CompletedAt)
-	}
-}
 
 // TestReconciliationFlushDBDisasterSelfHealsAcrossPagesIntegration 模拟 Redis 内存全量蒸发：
 // 对测试隔离库执行 FlushDB 后，后台对账按 BatchSize=2 跨页补回全部在途任务并最终 SUCCEEDED，
@@ -175,9 +145,9 @@ func TestReconciliationFlushDBDisasterSelfHealsAcrossPagesIntegration(t *testing
 	}
 
 	// 终态对照任务分毫未变：对账只认 PENDING/RETRYING，绝不复活终态。
-	assertTaskSnapshotUnchanged(t, "succeeded control", okSnap, h.snapshotTask(okTask.ID))
-	assertTaskSnapshotUnchanged(t, "dead-letter control", deadSnap, h.snapshotTask(deadTask.ID))
-	assertTaskSnapshotUnchanged(t, "cancelled control", cancelSnap, h.snapshotTask(cancelTask.ID))
+	assertTaskFrozen(t, "succeeded control", okSnap, h.snapshotTask(okTask.ID))
+	assertTaskFrozen(t, "dead-letter control", deadSnap, h.snapshotTask(deadTask.ID))
+	assertTaskFrozen(t, "cancelled control", cancelSnap, h.snapshotTask(cancelTask.ID))
 
 	mu.Lock()
 	flakyHits := hitsByTask[flakyTask.ID.String()]

@@ -3,7 +3,6 @@ package api_test
 import (
 	"context"
 	"errors"
-	"sort"
 	"sync/atomic"
 	"time"
 
@@ -109,13 +108,18 @@ type fakeTaskStore struct {
 	lastCtxTaskID     uuid.UUID
 	lastCtxHasTask    bool
 
-	// endpoints 关联同包 fakeEndpointStore 以便重放路径模拟真实启停状态检查；
-	// lastListFilter 供列表接口断言边界解析后的过滤参数。
+	// endpoints 关联同包 fakeEndpointStore 以便单对象重放路径（ReplayTask）模拟真实启停状态检查；
+	// 列表与批量重放只记录入参并回放测试预置结果：真实 SQL 过滤、排序、分组与跳过禁用端点汇总
+	// 已由 internal/infra/pg/task_read_repo_test.go 与 task_replay_repo_test.go 完整覆盖。
 	endpoints        *fakeEndpointStore
+	listTasksResult  []domain.Task
+	listTasksErr     error
 	lastListFilter   domain.TaskListFilter
-	replayTruncated  bool
+	replayDeadResult domain.DeadLetterReplayResult
 	replayDeadErr    error
 	lastReplayFilter domain.DeadLetterReplayFilter
+	lastReplayWindow time.Duration
+	lastReplayNow    time.Time
 }
 
 func newFakeTaskStore() *fakeTaskStore {
@@ -186,27 +190,10 @@ func (s *fakeTaskStore) CancelTask(ctx context.Context, taskID uuid.UUID, now ti
 
 func (s *fakeTaskStore) ListTasks(_ context.Context, filter domain.TaskListFilter) ([]domain.Task, error) {
 	s.lastListFilter = filter
-
-	tasks := make([]domain.Task, 0, len(s.byID))
-	for _, task := range s.byID {
-		if filter.EndpointID != nil && task.EndpointID != *filter.EndpointID {
-			continue
-		}
-		if filter.Status != nil && task.Status != *filter.Status {
-			continue
-		}
-		tasks = append(tasks, task)
+	if s.listTasksErr != nil {
+		return nil, s.listTasksErr
 	}
-	sort.Slice(tasks, func(i, j int) bool {
-		if !tasks[i].CreatedAt.Equal(tasks[j].CreatedAt) {
-			return tasks[i].CreatedAt.After(tasks[j].CreatedAt)
-		}
-		return tasks[i].ID.String() > tasks[j].ID.String()
-	})
-	if len(tasks) > filter.Limit {
-		tasks = tasks[:filter.Limit]
-	}
-	return tasks, nil
+	return s.listTasksResult, nil
 }
 
 func (s *fakeTaskStore) ReplayTask(ctx context.Context, taskID uuid.UUID, defaultWindow time.Duration, now time.Time) (domain.Task, error) {
@@ -233,105 +220,19 @@ func (s *fakeTaskStore) ReplayTask(ctx context.Context, taskID uuid.UUID, defaul
 	return task, nil
 }
 
-func (s *fakeTaskStore) ReplayDeadLetters(ctx context.Context, filter domain.DeadLetterReplayFilter, defaultWindow time.Duration, now time.Time) (domain.DeadLetterReplayResult, error) {
-	if s.endpoints == nil {
-		return domain.DeadLetterReplayResult{}, errors.New("fakeTaskStore requires a fakeEndpointStore for replay")
-	}
+func (s *fakeTaskStore) ReplayDeadLetters(_ context.Context, filter domain.DeadLetterReplayFilter, defaultWindow time.Duration, now time.Time) (domain.DeadLetterReplayResult, error) {
 	s.lastReplayFilter = filter
+	s.lastReplayWindow = defaultWindow
+	s.lastReplayNow = now
 	if s.replayDeadErr != nil {
 		return domain.DeadLetterReplayResult{}, s.replayDeadErr
 	}
-	if filter.EndpointID != nil {
-		ep, ok := s.endpoints.items[*filter.EndpointID]
-		if !ok {
-			return domain.DeadLetterReplayResult{}, domain.ErrEndpointNotFound
-		}
-		if !ep.Enabled {
-			return domain.DeadLetterReplayResult{}, domain.ErrEndpointDisabled
-		}
-	}
-
-	result := domain.DeadLetterReplayResult{
-		TaskIDs:                  []uuid.UUID{},
-		SkippedDisabledEndpoints: []domain.SkippedDisabledEndpoint{},
-	}
-
-	selected := make(map[uuid.UUID]struct{}, len(filter.TaskIDs))
-	for _, id := range filter.TaskIDs {
-		selected[id] = struct{}{}
-	}
-
-	matching := make([]domain.Task, 0, len(s.byID))
-	for _, task := range s.byID {
-		if task.Status != domain.TaskStatusDeadLetter {
-			continue
-		}
-		if filter.TaskIDs != nil {
-			if _, ok := selected[task.ID]; !ok {
-				continue
-			}
-		} else {
-			if filter.EndpointID != nil && task.EndpointID != *filter.EndpointID {
-				continue
-			}
-			if filter.From != nil && (task.CompletedAt == nil || task.CompletedAt.Before(*filter.From)) {
-				continue
-			}
-			if filter.To != nil && (task.CompletedAt == nil || task.CompletedAt.After(*filter.To)) {
-				continue
-			}
-		}
-		matching = append(matching, task)
-	}
-	sort.Slice(matching, func(i, j int) bool {
-		ci, cj := matching[i].CompletedAt, matching[j].CompletedAt
-		if ci != nil && cj != nil && !ci.Equal(*cj) {
-			return ci.Before(*cj)
-		}
-		return matching[i].ID.String() < matching[j].ID.String()
-	})
-
-	skipped := make(map[uuid.UUID]domain.SkippedDisabledEndpoint)
-	for _, task := range matching {
-		ep, ok := s.endpoints.items[task.EndpointID]
-		if !ok {
-			continue
-		}
-		if !ep.Enabled {
-			item := skipped[ep.ID]
-			item.EndpointID = ep.ID
-			item.Name = ep.Name
-			item.SkippedCount++
-			skipped[ep.ID] = item
-			continue
-		}
-		replayed := task
-		if err := replayed.Replay(ep, defaultWindow, now); err != nil {
-			return domain.DeadLetterReplayResult{}, err
-		}
-		s.byID[replayed.ID] = replayed
-		s.outbox = append(s.outbox, replayed.ID)
-		result.TaskIDs = append(result.TaskIDs, replayed.ID)
-	}
-
-	if filter.TaskIDs == nil {
-		result.Truncated = s.replayTruncated
-	}
-	if filter.EndpointID == nil && !result.Truncated {
-		ids := make([]uuid.UUID, 0, len(skipped))
-		for id := range skipped {
-			ids = append(ids, id)
-		}
-		sort.Slice(ids, func(i, j int) bool { return ids[i].String() < ids[j].String() })
-		for _, id := range ids {
-			result.SkippedDisabledEndpoints = append(result.SkippedDisabledEndpoints, skipped[id])
-		}
-	}
-	return result, nil
+	return s.replayDeadResult, nil
 }
 
 type fakeLocker struct {
 	held               map[uuid.UUID]string
+	acquireTTL         time.Duration
 	releaseCount       int
 	acquireDeadline    time.Time
 	acquireHasDeadline bool
@@ -344,8 +245,9 @@ func newFakeLocker() *fakeLocker {
 	return &fakeLocker{held: make(map[uuid.UUID]string)}
 }
 
-func (l *fakeLocker) AcquireExecutionLock(ctx context.Context, taskID uuid.UUID, _ time.Duration) (string, bool, error) {
+func (l *fakeLocker) AcquireExecutionLock(ctx context.Context, taskID uuid.UUID, ttl time.Duration) (string, bool, error) {
 	l.acquireDeadline, l.acquireHasDeadline = ctx.Deadline()
+	l.acquireTTL = ttl
 	if _, exists := l.held[taskID]; exists {
 		return "", false, nil
 	}

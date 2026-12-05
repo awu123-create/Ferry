@@ -28,8 +28,7 @@ type skippedDisabledRow struct {
 }
 
 // ReplayTask 在单个 PostgreSQL 事务内以 FOR UPDATE 行锁锁定并重放单条 DEAD_LETTER 任务：
-// 领域校验通过后重置生命周期字段，并同事务登记立即到期的 Outbox 调度意图
-// （见 docs/adr/0005-state-machine-dlq-replay-and-observability-boundary.md）。
+// 领域校验通过后重置生命周期字段，并同事务登记立即到期的 Outbox 调度意图。
 func (s *Store) ReplayTask(ctx context.Context, taskID uuid.UUID, defaultWindow time.Duration, now time.Time) (domain.Task, error) {
 	if _, err := domain.NewTaskReplayReset(defaultWindow, now); err != nil {
 		return domain.Task{}, err
@@ -125,6 +124,8 @@ func (s *Store) ReplayDeadLetters(ctx context.Context, filter domain.DeadLetterR
 		}
 
 		applyFilter := func(q *gorm.DB) *gorm.DB {
+			// 状态字面量必须硬编码 'DEAD_LETTER'（与 task_reconcile_repo.go 的字面量约束一致）：
+			// 参数化会在 PrepareStmt 通用计划下因无法证明谓词成立而丢弃 tasks_dlq_* 部分索引。
 			q = q.Where("tasks.status = 'DEAD_LETTER'")
 			if filter.TaskIDs != nil {
 				return q.Where("tasks.id IN ?", filter.TaskIDs)

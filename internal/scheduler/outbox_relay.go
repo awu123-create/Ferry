@@ -73,8 +73,7 @@ func NewOutboxRelay(
 	}, nil
 }
 
-// Run 启动单连接 LISTEN 扇出协程以及互不阻塞的立即/延迟双通道循环，直到 ctx 取消并等待全部协程退出
-// （详见 docs/adr/0002-transactional-outbox-batch-relay.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
+// Run 启动单连接 LISTEN 扇出协程以及互不阻塞的立即/延迟双通道循环，直到 ctx 取消并等待全部协程退出。
 func (r *OutboxRelay) Run(ctx context.Context) error {
 	immediateWake := make(chan struct{}, 1)
 	delayedWake := make(chan struct{}, 1)

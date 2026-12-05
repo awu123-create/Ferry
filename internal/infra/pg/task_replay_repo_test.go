@@ -731,7 +731,8 @@ func TestStore_ReplayMigrationRoundtripAndIndexPlans(t *testing.T) {
 		t.Fatalf("analyze tasks failed: %v", err)
 	}
 
-	// 通用计划下 PREPARE + EXPLAIN：断言 4 种列表查询与 2 种死信查询分别命中对应新索引。
+	// 通用计划下 PREPARE + EXPLAIN：断言 4 种列表查询、2 种死信查询与 ReplayDeadLetters 的
+	// FOR UPDATE OF tasks SKIP LOCKED 锁定候选扫描分别命中对应新索引。
 	planCtx, cancelPlan := context.WithTimeout(ctx, 30*time.Second)
 	defer cancelPlan()
 	planConn, err := raw.Conn(planCtx)
@@ -787,6 +788,34 @@ func TestStore_ReplayMigrationRoundtripAndIndexPlans(t *testing.T) {
 			prepare: "PREPARE dlq_endpoint (uuid, int) AS SELECT tasks.id FROM tasks JOIN endpoints ON endpoints.id = tasks.endpoint_id " +
 				"WHERE endpoints.enabled = TRUE AND tasks.status = 'DEAD_LETTER' AND tasks.endpoint_id = $1 ORDER BY tasks.completed_at ASC, tasks.id ASC LIMIT $2",
 			execute:   "EXPLAIN (FORMAT text) EXECUTE dlq_endpoint('" + epDLQ1.ID.String() + "', 500)",
+			wantIndex: "tasks_dlq_endpoint_completed_idx",
+		},
+		{
+			// ReplayDeadLetters 的锁定候选扫描：行锁子句不得让通用计划丢弃 tasks_dlq_* 部分索引。
+			name: "dlq_all_lock",
+			prepare: "PREPARE dlq_all_lock (int) AS SELECT tasks.id, tasks.endpoint_id FROM tasks JOIN endpoints ON endpoints.id = tasks.endpoint_id " +
+				"WHERE endpoints.enabled = TRUE AND tasks.status = 'DEAD_LETTER' ORDER BY tasks.completed_at ASC, tasks.id ASC LIMIT $1 " +
+				"FOR UPDATE OF tasks SKIP LOCKED",
+			execute:   "EXPLAIN (FORMAT text) EXECUTE dlq_all_lock(500)",
+			wantIndex: "tasks_dlq_completed_idx",
+		},
+		{
+			// ReplayDeadLetters 按端点 + from/to 区间的锁定扫描变体：completed_at 区间使优化器
+			// 偏向按 completed_at 前导的 tasks_dlq_completed_idx，同样严格命中部分索引谓词。
+			name: "dlq_endpoint_range_lock",
+			prepare: "PREPARE dlq_endpoint_range_lock (uuid, timestamptz, timestamptz, int) AS SELECT tasks.id, tasks.endpoint_id FROM tasks JOIN endpoints ON endpoints.id = tasks.endpoint_id " +
+				"WHERE endpoints.enabled = TRUE AND tasks.status = 'DEAD_LETTER' AND tasks.endpoint_id = $1 AND tasks.completed_at >= $2 AND tasks.completed_at <= $3 " +
+				"ORDER BY tasks.completed_at ASC, tasks.id ASC LIMIT $4 FOR UPDATE OF tasks SKIP LOCKED",
+			execute:   "EXPLAIN (FORMAT text) EXECUTE dlq_endpoint_range_lock('" + epDLQ1.ID.String() + "', now() - interval '1 hour', now() + interval '1 hour', 500)",
+			wantIndex: "tasks_dlq_completed_idx",
+		},
+		{
+			// ReplayDeadLetters 指定端点的锁定扫描：命中端点前导的 tasks_dlq_endpoint_completed_idx。
+			name: "dlq_endpoint_lock",
+			prepare: "PREPARE dlq_endpoint_lock (uuid, int) AS SELECT tasks.id, tasks.endpoint_id FROM tasks JOIN endpoints ON endpoints.id = tasks.endpoint_id " +
+				"WHERE endpoints.enabled = TRUE AND tasks.status = 'DEAD_LETTER' AND tasks.endpoint_id = $1 ORDER BY tasks.completed_at ASC, tasks.id ASC LIMIT $2 " +
+				"FOR UPDATE OF tasks SKIP LOCKED",
+			execute:   "EXPLAIN (FORMAT text) EXECUTE dlq_endpoint_lock('" + epDLQ1.ID.String() + "', 500)",
 			wantIndex: "tasks_dlq_endpoint_completed_idx",
 		},
 	}

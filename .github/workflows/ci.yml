@@ -27,10 +27,9 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Check formatting, ADR numbering, and scripts
+      - name: Check formatting and scripts
         run: |
           make fmt-check
-          make check-adr
           shellcheck --version
           make check-scripts
 
@@ -41,6 +40,13 @@ jobs:
 
       - name: Run unit tests
         run: make test
+
+      - name: Run fuzz smoke tests
+        run: |
+          go test -run '^$' -fuzz '^FuzzNewTaskHeaders$' -fuzztime=3s ./internal/domain
+          go test -run '^$' -fuzz '^FuzzComputeRequestSHA256$' -fuzztime=3s ./internal/domain
+          go test -run '^$' -fuzz '^FuzzSanitizeUTF8$' -fuzztime=3s ./internal/infra/httpclient
+          go test -run '^$' -fuzz '^FuzzParseRetryAfter$' -fuzztime=3s ./internal/infra/httpclient
 
       - name: Build cmd binaries
         run: make build
@@ -71,11 +77,8 @@ jobs:
       - name: Run integration tests
         run: make test-integration
 
-      - name: Run Milestone 1 black-box verification
-        run: timeout 120 env SKIP_TESTS=1 make verify-m1
-
-      - name: Run Milestone 2 black-box verification
-        run: timeout 180 env SKIP_TESTS=1 make verify-m2
+      - name: Run end-to-end black-box verification
+        run: timeout 240 env SKIP_TESTS=1 make verify
 
       - name: Tear down services
         if: always()

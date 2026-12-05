@@ -22,8 +22,7 @@ const (
 )
 
 // ClaimAndDispatchImmediateOutbox 在有界事务内通过 FOR UPDATE SKIP LOCKED 抢占最多 limit 条
-// 立即到期（deliver_at <= now）的 outbox 记录，调用 dispatch 派发并在成功后物理删除
-// （详见 docs/adr/0002-transactional-outbox-batch-relay.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
+// 立即到期（deliver_at <= now）的 outbox 记录，调用 dispatch 派发并在成功后物理删除。
 func (s *Store) ClaimAndDispatchImmediateOutbox(
 	ctx context.Context,
 	now time.Time,
@@ -45,8 +44,7 @@ func (s *Store) ClaimAndDispatchImmediateOutbox(
 }
 
 // ClaimAndDispatchDelayedOutbox 在带超时的事务里，用 FOR UPDATE SKIP LOCKED 取出最多 limit 条
-// 还没到点的 outbox 记录（deliver_at > now），交给 dispatch 写入延迟池，成功后再删除这些记录
-// （见 docs/adr/0002-transactional-outbox-batch-relay.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
+// 还没到点的 outbox 记录（deliver_at > now），交给 dispatch 写入延迟池，成功后再删除这些记录。
 func (s *Store) ClaimAndDispatchDelayedOutbox(
 	ctx context.Context,
 	now time.Time,
@@ -125,8 +123,7 @@ func (s *Store) claimAndDispatchOutbox(
 // WaitForOutboxNotification 复用专用 pgx 连接监听 PostgreSQL 通道 'ferry_outbox'，直到收到通知或 ctx 取消/超时。
 // 空闲期间以 listenPingInterval 为周期探活：周期到点先 Ping，Ping 成功静默继续监听（不产生虚假唤醒与告警），
 // Ping 失败立即销毁死连接并返回错误，交由 OutboxRelay.runListener 重建新连接；
-// 其余连接错误同样销毁重连，确保静默被杀的后端连接在最长一个探活周期内被探知
-// （见 docs/adr/0006-tech-stack-and-engineering-tooling.md）。
+// 其余连接错误同样销毁重连，确保静默被杀的后端连接在最长一个探活周期内被探知。
 func (s *Store) WaitForOutboxNotification(ctx context.Context) error {
 	s.listenMu.Lock()
 	defer s.listenMu.Unlock()

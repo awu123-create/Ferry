@@ -3,7 +3,6 @@ package api_test
 import (
 	"bytes"
 	"encoding/json/v2"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/awu123-create/ferry/internal/api"
+	"github.com/awu123-create/ferry/internal/config"
 	"github.com/awu123-create/ferry/internal/domain"
 )
 
@@ -136,10 +136,9 @@ func assertErrCode(t *testing.T, body []byte, wantStatus int, wantCode string) {
 func TestHandler_ListTasksQueryValidation(t *testing.T) {
 	e := newReplayTestEnv(t)
 	ep := e.newEndpoint(t, "list-orders", true)
-	disabled := e.newEndpoint(t, "list-disabled", false)
 
-	// 五种状态各造一条任务：同毫秒 created_at 由 id DESC 决胜。
-	base := e.now.Add(-time.Hour)
+	// 真实 SQL 过滤/排序/截断语义由 internal/infra/pg/task_read_repo_test.go 覆盖；
+	// 这里只验证 Query 解析校验、传入 Port 的 TaskListFilter 精确匹配与响应序列化。
 	statuses := []domain.TaskStatus{
 		domain.TaskStatusPending,
 		domain.TaskStatusRetrying,
@@ -147,27 +146,24 @@ func TestHandler_ListTasksQueryValidation(t *testing.T) {
 		domain.TaskStatusDeadLetter,
 		domain.TaskStatusCancelled,
 	}
-	for i, status := range statuses {
-		completed := base
-		task := domain.Task{
+
+	t.Run("default_limit_and_preset_result_serialization", func(t *testing.T) {
+		base := e.now.Add(-time.Hour)
+		preset := domain.Task{
 			ID:             uuid.New(),
 			EndpointID:     ep.ID,
-			IdempotencyKey: fmt.Sprintf("list-%d", i),
-			Status:         status,
-			Attempt:        1,
+			IdempotencyKey: "list-preset-1",
+			Status:         domain.TaskStatusSucceeded,
+			Attempt:        2,
+			ReplayCount:    1,
 			MaxAttempts:    6,
 			NextRunAt:      base,
 			DeadlineAt:     base.Add(time.Hour),
 			CreatedAt:      base,
 			UpdatedAt:      base,
 		}
-		if status.IsTerminal() {
-			task.CompletedAt = &completed
-		}
-		e.taskStore.byID[task.ID] = task
-	}
+		e.taskStore.listTasksResult = []domain.Task{preset}
 
-	t.Run("default_limit_is_50_and_no_filter_returns_all_sorted", func(t *testing.T) {
 		rec, body := e.doJSON(t, http.MethodGet, "/v1/tasks", nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200 OK, got %d: %s", rec.Code, body)
@@ -182,13 +178,19 @@ func TestHandler_ListTasksQueryValidation(t *testing.T) {
 		if err := json.Unmarshal(body, &out); err != nil {
 			t.Fatalf("decode list response: %v", err)
 		}
-		if len(out.Items) != len(statuses) {
-			t.Fatalf("expected %d items, got %d", len(statuses), len(out.Items))
+		if len(out.Items) != 1 || out.Items[0].ID != preset.ID || out.Items[0].Status != string(domain.TaskStatusSucceeded) {
+			t.Fatalf("expected preset task serialized as-is, got %+v", out.Items)
 		}
-		for i := 1; i < len(out.Items); i++ {
-			if out.Items[i-1].ID.String() <= out.Items[i].ID.String() {
-				t.Fatalf("expected items ordered by id DESC on created_at tie: %v", out.Items)
-			}
+	})
+
+	t.Run("empty_result_serializes_empty_items_array", func(t *testing.T) {
+		e.taskStore.listTasksResult = nil
+		rec, body := e.doJSON(t, http.MethodGet, "/v1/tasks", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d: %s", rec.Code, body)
+		}
+		if !strings.Contains(string(body), `"items":[]`) {
+			t.Fatalf("expected empty items encoded as [], got %s", body)
 		}
 	})
 
@@ -208,18 +210,15 @@ func TestHandler_ListTasksQueryValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("status_filter_matches_each_state", func(t *testing.T) {
+	t.Run("status_filter_passes_each_state_to_store", func(t *testing.T) {
 		for _, status := range statuses {
-			rec, body := e.doRawQuery(t, "/v1/tasks", "status="+string(status))
+			rec, _ := e.doRawQuery(t, "/v1/tasks", "status="+string(status))
 			if rec.Code != http.StatusOK {
 				t.Fatalf("expected 200 for status=%s, got %d", status, rec.Code)
 			}
-			var out replayListItemsResp
-			if err := json.Unmarshal(body, &out); err != nil {
-				t.Fatalf("decode list response: %v", err)
-			}
-			if len(out.Items) != 1 || out.Items[0].Status != string(status) {
-				t.Fatalf("expected single %s item, got %+v", status, out.Items)
+			got := e.taskStore.lastListFilter.Status
+			if got == nil || *got != status {
+				t.Fatalf("expected status filter %s passed to store, got %+v", status, got)
 			}
 		}
 	})
@@ -234,32 +233,13 @@ func TestHandler_ListTasksQueryValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("endpoint_id_filter_and_missing_endpoint_returns_empty_items", func(t *testing.T) {
-		rec, body := e.doRawQuery(t, "/v1/tasks", "endpoint_id="+ep.ID.String())
+	t.Run("endpoint_id_filter_passes_through", func(t *testing.T) {
+		rec, _ := e.doRawQuery(t, "/v1/tasks", "endpoint_id="+ep.ID.String())
 		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200, got %d: %s", rec.Code, body)
+			t.Fatalf("expected 200, got %d", rec.Code)
 		}
-		var out replayListItemsResp
-		if err := json.Unmarshal(body, &out); err != nil {
-			t.Fatalf("decode list response: %v", err)
-		}
-		if len(out.Items) != len(statuses) {
-			t.Fatalf("expected %d items for existing endpoint, got %d", len(statuses), len(out.Items))
-		}
-
-		missing := uuid.New()
-		rec, body = e.doRawQuery(t, "/v1/tasks", "endpoint_id="+missing.String())
-		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200 for missing endpoint, got %d: %s", rec.Code, body)
-		}
-		if !strings.Contains(string(body), `"items":[]`) {
-			t.Fatalf("expected empty items array, got %s", body)
-		}
-
-		// 禁用端点不改变列表可见性：仍按过滤正常返回。
-		rec, body = e.doRawQuery(t, "/v1/tasks", "endpoint_id="+disabled.ID.String())
-		if rec.Code != http.StatusOK || !strings.Contains(string(body), `"items":[]`) {
-			t.Fatalf("expected 200 empty items for disabled endpoint, got %d: %s", rec.Code, body)
+		if e.taskStore.lastListFilter.EndpointID == nil || *e.taskStore.lastListFilter.EndpointID != ep.ID {
+			t.Fatalf("expected endpoint filter %s passed to store, got %+v", ep.ID, e.taskStore.lastListFilter.EndpointID)
 		}
 	})
 
@@ -431,6 +411,9 @@ func TestHandler_ReplayTaskRoute(t *testing.T) {
 
 func TestHandler_ReplayDeadLettersRoute(t *testing.T) {
 	// 各子用例独立构造环境，避免前序重放改变后续断言的初始状态。
+	// 批量重放的真实 SQL 筛选、排序、禁用端点跳过与 FOR UPDATE SKIP LOCKED 语义
+	// 由 internal/infra/pg/task_replay_repo_test.go 覆盖；这里用预置结果/错误 Stub
+	// 验证 Body 解析校验、传入 Port 的 DeadLetterReplayFilter 精确匹配与响应/错误映射。
 	newEnvWithDeadLetters := func(t *testing.T) (*replayTestEnv, domain.Endpoint, domain.Endpoint, domain.Task, domain.Task, domain.Task) {
 		t.Helper()
 		e := newReplayTestEnv(t)
@@ -439,13 +422,16 @@ func TestHandler_ReplayDeadLettersRoute(t *testing.T) {
 		dlEnabled1 := e.newDeadLetter(t, enabled, "batch-ok-1", e.now.Add(-3*time.Minute))
 		dlEnabled2 := e.newDeadLetter(t, enabled, "batch-ok-2", e.now.Add(-2*time.Minute))
 		dlDisabled := e.newDeadLetter(t, disabled, "batch-skip-1", e.now.Add(-time.Minute))
-		e.newDeadLetter(t, disabled, "batch-out-of-window", e.now.Add(-48*time.Hour))
 		return e, enabled, disabled, dlEnabled1, dlEnabled2, dlDisabled
 	}
 
 	t.Run("empty_body_equivalent_to_empty_object", func(t *testing.T) {
 		// 全新环境无任何死信：空体、空白体与 {} 均等价返回空结果。
 		e := newReplayTestEnv(t)
+		e.taskStore.replayDeadResult = domain.DeadLetterReplayResult{
+			TaskIDs:                  []uuid.UUID{},
+			SkippedDisabledEndpoints: []domain.SkippedDisabledEndpoint{},
+		}
 		for _, body := range [][]byte{nil, []byte("{}"), []byte("   \n\t ")} {
 			rec, raw := e.doJSON(t, http.MethodPost, "/v1/dlq/replay", body)
 			if rec.Code != http.StatusOK {
@@ -463,6 +449,13 @@ func TestHandler_ReplayDeadLettersRoute(t *testing.T) {
 				t.Fatalf("expected empty arrays encoded as [], got %s", raw)
 			}
 		}
+		// 边界按缺省窗口与自身时钟调用 Port。
+		if e.taskStore.lastReplayWindow != config.DefaultTaskWindow {
+			t.Fatalf("expected default task window %v passed to store, got %v", config.DefaultTaskWindow, e.taskStore.lastReplayWindow)
+		}
+		if !e.taskStore.lastReplayNow.Equal(e.now) {
+			t.Fatalf("expected handler clock %v passed to store, got %v", e.now, e.taskStore.lastReplayNow)
+		}
 
 		// 顶层字面量 null 不是对象：必须拒绝而非静默当成 {}。
 		for _, body := range [][]byte{[]byte("null"), []byte("  null  "), []byte(`["x"]`), []byte(`"ok"`)} {
@@ -476,26 +469,54 @@ func TestHandler_ReplayDeadLettersRoute(t *testing.T) {
 
 	t.Run("empty_body_and_object_behave_identically_with_dead_letters", func(t *testing.T) {
 		e, _, _, dlEnabled1, dlEnabled2, _ := newEnvWithDeadLetters(t)
-
-		recNil, rawNil := e.doJSON(t, http.MethodPost, "/v1/dlq/replay", nil)
-		if recNil.Code != http.StatusOK {
-			t.Fatalf("expected 200 for nil body, got %d: %s", recNil.Code, rawNil)
+		e.taskStore.replayDeadResult = domain.DeadLetterReplayResult{
+			TaskIDs:                  []uuid.UUID{dlEnabled1.ID, dlEnabled2.ID},
+			SkippedDisabledEndpoints: []domain.SkippedDisabledEndpoint{},
 		}
-		var outNil replayDeadLettersResp
-		if err := json.Unmarshal(rawNil, &outNil); err != nil {
+
+		var bodies [][]byte
+		recNil, rawNil := e.doJSON(t, http.MethodPost, "/v1/dlq/replay", nil)
+		bodies = append(bodies, rawNil)
+		recObj, rawObj := e.doJSON(t, http.MethodPost, "/v1/dlq/replay", []byte("{}"))
+		bodies = append(bodies, rawObj)
+		for _, rec := range []*httptest.ResponseRecorder{recNil, recObj} {
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200 for empty body variants, got %d", rec.Code)
+			}
+		}
+		if !bytes.Equal(bodies[0], bodies[1]) {
+			t.Fatalf("expected nil body and {} to behave identically, got %s vs %s", bodies[0], bodies[1])
+		}
+		var out replayDeadLettersResp
+		if err := json.Unmarshal(rawNil, &out); err != nil {
 			t.Fatalf("decode nil body response: %v", err)
 		}
-		if outNil.ReplayedCount != 2 || outNil.TaskIDs[0] != dlEnabled1.ID || outNil.TaskIDs[1] != dlEnabled2.ID {
-			t.Fatalf("unexpected nil body replay result: %+v", outNil)
+		if out.ReplayedCount != 2 || out.TaskIDs[0] != dlEnabled1.ID || out.TaskIDs[1] != dlEnabled2.ID {
+			t.Fatalf("unexpected replay result: %+v", out)
 		}
 	})
 
-	t.Run("task_ids_mode_replays_selected_and_summarizes_disabled", func(t *testing.T) {
+	t.Run("task_ids_mode_passes_selected_ids_and_serializes_skipped_summary", func(t *testing.T) {
 		e, _, disabled, dlEnabled1, _, dlDisabled := newEnvWithDeadLetters(t)
+		e.taskStore.replayDeadResult = domain.DeadLetterReplayResult{
+			TaskIDs: []uuid.UUID{dlEnabled1.ID},
+			SkippedDisabledEndpoints: []domain.SkippedDisabledEndpoint{{
+				EndpointID:   disabled.ID,
+				Name:         "batch-disabled",
+				SkippedCount: 1,
+			}},
+		}
 		body := []byte(`{"task_ids":["` + dlDisabled.ID.String() + `","` + dlEnabled1.ID.String() + `"]}`)
 		rec, raw := e.doJSON(t, http.MethodPost, "/v1/dlq/replay", body)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d: %s", rec.Code, raw)
+		}
+		gotFilter := e.taskStore.lastReplayFilter
+		if len(gotFilter.TaskIDs) != 2 || gotFilter.TaskIDs[0] != dlDisabled.ID || gotFilter.TaskIDs[1] != dlEnabled1.ID {
+			t.Fatalf("expected parsed task_ids passed to store in order, got %+v", gotFilter.TaskIDs)
+		}
+		if gotFilter.EndpointID != nil || gotFilter.From != nil || gotFilter.To != nil {
+			t.Fatalf("expected task_ids mode to stay mutually exclusive, got %+v", gotFilter)
 		}
 		var out replayDeadLettersResp
 		if err := json.Unmarshal(raw, &out); err != nil {
@@ -587,22 +608,33 @@ func TestHandler_ReplayDeadLettersRoute(t *testing.T) {
 	})
 
 	t.Run("condition_mode_endpoint_not_found_and_disabled", func(t *testing.T) {
-		e, _, disabled, _, _, _ := newEnvWithDeadLetters(t)
+		// 端点存在性与启用状态由存储层裁决，领域错误经边界映射为 404/400。
+		e := newReplayTestEnv(t)
+		e.taskStore.replayDeadErr = domain.ErrEndpointNotFound
 		rec, body := e.doJSON(t, http.MethodPost, "/v1/dlq/replay", []byte(`{"endpoint_id":"`+uuid.New().String()+`"}`))
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("expected 404 for missing endpoint, got %d: %s", rec.Code, body)
 		}
 		assertErrCode(t, body, http.StatusNotFound, "ENDPOINT_NOT_FOUND")
 
-		rec, body = e.doJSON(t, http.MethodPost, "/v1/dlq/replay", []byte(`{"endpoint_id":"`+disabled.ID.String()+`"}`))
+		e.taskStore.replayDeadErr = domain.ErrEndpointDisabled
+		rec, body = e.doJSON(t, http.MethodPost, "/v1/dlq/replay", []byte(`{"endpoint_id":"`+uuid.New().String()+`"}`))
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for disabled endpoint, got %d: %s", rec.Code, body)
 		}
 		assertErrCode(t, body, http.StatusBadRequest, "ENDPOINT_DISABLED")
 	})
 
-	t.Run("global_mode_replays_enabled_and_reports_skipped_summary", func(t *testing.T) {
+	t.Run("global_mode_serializes_store_result_and_skipped_summary", func(t *testing.T) {
 		e, _, disabled, dlEnabled1, dlEnabled2, _ := newEnvWithDeadLetters(t)
+		e.taskStore.replayDeadResult = domain.DeadLetterReplayResult{
+			TaskIDs: []uuid.UUID{dlEnabled1.ID, dlEnabled2.ID},
+			SkippedDisabledEndpoints: []domain.SkippedDisabledEndpoint{{
+				EndpointID:   disabled.ID,
+				Name:         "batch-disabled",
+				SkippedCount: 2,
+			}},
+		}
 		rec, raw := e.doJSON(t, http.MethodPost, "/v1/dlq/replay", nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d: %s", rec.Code, raw)
@@ -614,8 +646,9 @@ func TestHandler_ReplayDeadLettersRoute(t *testing.T) {
 		if out.ReplayedCount != 2 || out.Truncated {
 			t.Fatalf("expected 2 replayed without truncation, got %+v", out)
 		}
+		// 响应按存储层给出的顺序原样回放 task_ids。
 		if out.TaskIDs[0] != dlEnabled1.ID || out.TaskIDs[1] != dlEnabled2.ID {
-			t.Fatalf("expected completed_at ASC replay order (earliest dead letter first), got %v", out.TaskIDs)
+			t.Fatalf("expected store-provided replay order preserved, got %v", out.TaskIDs)
 		}
 		if len(out.SkippedDisabledEndpoints) != 1 || out.SkippedDisabledEndpoints[0].SkippedCount != 2 {
 			t.Fatalf("expected disabled endpoint %s with 2 skipped dead letters, got %+v", disabled.ID, out.SkippedDisabledEndpoints)
@@ -624,11 +657,18 @@ func TestHandler_ReplayDeadLettersRoute(t *testing.T) {
 
 	t.Run("truncated_flag_from_store_passes_through", func(t *testing.T) {
 		e, _, _, _, _, _ := newEnvWithDeadLetters(t)
-		e.taskStore.replayTruncated = true
-
-		rec, raw := e.doJSON(t, http.MethodPost, "/v1/dlq/replay", []byte(`{"from":"`+e.now.Add(-4*time.Minute).Format(time.RFC3339)+`"}`))
+		e.taskStore.replayDeadResult = domain.DeadLetterReplayResult{
+			TaskIDs:                  []uuid.UUID{},
+			Truncated:                true,
+			SkippedDisabledEndpoints: []domain.SkippedDisabledEndpoint{},
+		}
+		from := e.now.Add(-4 * time.Minute)
+		rec, raw := e.doJSON(t, http.MethodPost, "/v1/dlq/replay", []byte(`{"from":"`+from.Format(time.RFC3339)+`"}`))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d: %s", rec.Code, raw)
+		}
+		if e.taskStore.lastReplayFilter.From == nil || !e.taskStore.lastReplayFilter.From.Equal(from) {
+			t.Fatalf("expected from filter %v passed to store, got %+v", from, e.taskStore.lastReplayFilter.From)
 		}
 		var out replayDeadLettersResp
 		if err := json.Unmarshal(raw, &out); err != nil {
