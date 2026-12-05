@@ -70,7 +70,7 @@ func (s *Store) AlignReconciledNextRunAt(
 		return 0, nil
 	}
 
-	ts := now.UTC()
+	ts := now.UTC().Truncate(time.Microsecond)
 	var applied int
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, item := range alignments {

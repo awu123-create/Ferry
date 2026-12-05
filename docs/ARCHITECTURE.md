@@ -66,6 +66,7 @@
 +----------------------------------+                          |                  |
            |                                                  |                  |
            | Outbox Relay 双通道独立取数 (SKIP LOCKED LIMIT 100, 单批 5s 硬超时)  |
+           | (LISTEN 专用连接每 30s 空闲 Ping 探活, 死链一个周期内销毁重建)       |
            v                                                  |                  |
    +-----------------------+                                  |                  |
    | 双通道按 deliver_at 拆 |                                  |                  |
@@ -90,18 +91,25 @@
 |  Step B: 查 PG tasks + 3s 短缓存 Endpoint；早到拦截(预约/退避严格 now<next,   | |
 |          立即保留 1s 容差) -> 覆写延迟池并清租约 -> 单 defer 放锁再 Ack；      | |
 |          若已终态放锁确认；若禁用或超 deadline_at -> 乐观锁 CAS 转 DLQ         | |
-|  Step C: 按 timeout_ms + LockGrace 续期（续期后共享 epTimeout + 0.75*Grace）  | |
+|  Step C: 按 timeout_ms + LockGrace 续期，整条持锁链路共享统一锁预算           | |
+|          lockDeadline = epTimeout + 0.75*Grace < 锁租期(续期耗尽预算即放弃出站)| |
 |          + Lua [admit_endpoint.lua] (AdmitOrDefer, Redis TIME):               | |
 |          1) 熔断检查 (含 HALF_OPEN 探测超时) -> 2) QPS 虚拟排号 next_free_ms  | |
 |          3) ZSet 并发槽位 -> 未通过则按 1/QPS 排号顺延 (超 deadline 直转 DLQ) | |
-|  Step D: 原样发送 BYTEA 载荷 + X-Ferry-Task-ID + HMAC-SHA256 签名头；          | |
-|          429/503 单值 Retry-After 封顶 3600s 正向抖动，<200 或 >=600 非标准     | |
-|          状态码记 HTTP_UNEXPECTED 直转 DLQ(UNEXPECTED_HTTP_STATUS)             | |
-|  Step E: PG 单事务写 task_attempts(含 replay_count) + (replay_count, attempt) | |
-|          乐观版本 CAS 流转；RETRYING 持锁复用同一 postCtx 截止时间写延迟池，   | |
+|  Step D: 出站 HTTP 用 httpCtx(=lockDeadline，停机排空取消时立即打断慢请求)；   | |
+|          原样发送 BYTEA 载荷 + X-Ferry-Task-ID + HMAC-SHA256 签名头；          | |
+|          429/503 单值 Retry-After 封顶 3600s 正向抖动("0"/读体耗尽等合法零等待 | |
+|          提示零延迟立即重排，非法语法回退指数退避)；响应片段与错误消息统一     | |
+|          UTF-8/NUL 清洗(截断劈断的残缺多字节前缀直接丢弃)防 PG SQLSTATE 22021；| |
+|          <200 或 >=600 非标准状态码记 HTTP_UNEXPECTED 直转 DLQ               | |
+|  Step E: 内部结算用 lockCtx(不随停机取消连坐，受 5s 与 lockDeadline 双封顶)：  | |
+|          PG 单事务写 task_attempts(含 replay_count) + (replay_count,attempt) | |
+|          乐观版本 CAS 流转；RETRYING 持锁复用同一 lockCtx 写延迟池，           | |
 |          剩余等待按事务提交完成后的时钟计算(写失败记 Warn 交由对账补回)；       | |
-|          提交后调 CompleteDelivery 归还槽位/更新熔断与冷却；内层单 defer 校验   | |
-|          token 放锁(瞬时报错记 Warn 靠 TTL)，外层再确认位移                     | |
+|          内层单 defer 校验 token 放锁(瞬时报错记 Warn 靠 TTL)，外层再 Ack：     | |
+|          非停机偶发 PG/Redis 报错也 Ack 释放 offsetTracker 队头连续水位         | |
+|          (任务由 60s Reconciler 兜底补回，绝不冻死分区提交水位)；              | |
+|          停机排空取消下的报错不 Ack，保留位移交 Kafka Rebalance 重投           | |
 +------------------------------------------------------------------------------+ |
      |                                                                           |
      v                                                                           |
@@ -109,18 +117,22 @@
 (或内置混沌靶场 chaos-receiver :8081)                                            |
                                                                                  |
 * Reconciler 旁路协程 (默认每 60s，宽限 60s): 按 (next_run_at, id) 游标翻页     |
-  排空超期在途行 -> 管道探活 Redis ZSCORE / lease / LOCK: 仍在 ZSet 且排期晚于    |
-  PG 记录时，仅当无活跃 Schedule Lease、无 Execution Lock 且新时间仍在 Deadline   |
-  内才乐观条件更新向后对齐 PG next_run_at（不覆盖池中分数）；已丢失且无锁则用     |
-  原子脚本 ZADD NX ferry:delayed <redis_now_ms> <id> 补回延迟池（取消标记与活跃   |
-  锁均拦截写回，仅 NX 实际新增时清理孤儿租约）交由 Forwarder 转发! --------------+
+  排空超期在途行 -> 单条只读原子 Lua 一次读取每任务的 ZSCORE / lease / LOCK       |
+  (消除非原子 Pipeline 在并发 Claim/Ack 插队下的租约误判撕裂): 仍在 ZSet 且排期   |
+  晚于 PG 记录时，仅当无活跃 Schedule Lease、无 Execution Lock 且新时间仍在       |
+  Deadline 内才乐观条件更新向后对齐 PG next_run_at（不覆盖池中分数）；池中排期   |
+  越过 DeadlineAt 时按 max(redis_now, ceil_ms(deadline)) 原子收拢——截止已过     |
+  拉回 redis_now 立即唤醒交 Worker 转 DLQ(TTL_EXPIRED)，截止未到收拢到到期点      |
+  绝不提前误发 HTTP，并把 PG next_run_at 对齐到 DeadlineAt 防止到期前每轮空扫；  |
+  已丢失且无锁则原子脚本 ZADD NX ferry:delayed <redis_now_ms> <id> 补回延迟池     |
+  （取消标记与活跃锁均拦截写回，仅 NX 实际新增时清理孤儿租约）交 Forwarder 转发! |
 ```
 
 ### 3.3 有界回退与防空转证明（同时约束“环路频率”与“总存活时长”）
 
 1. **环路频率有界（杜绝大积压空转风暴）**：当某下游限流（如 `20 QPS`）或触发熔断 `OPEN` 且瞬间涌入上万条任务时，`admit_endpoint.lua` 不采用固定 `1s` 盲目重试，而是维护每个 `Endpoint` 的虚拟空闲游标 `next_free_ms`，按 `1 / rate_limit_qps`（如每单 `+50ms`）将积压任务依次排号分摊至未来时间轴。每条受限任务仅在轮到自身配额槽位时被唤醒一次，彻底消除高频回灌对 Forwarder、共享 Kafka Topic 与 PG 读库的无效消耗。
 2. **总存活时长有界（`deadline_at` 硬截断）**：创建任务入站 `deliver_at` 限制在 `now + 30d` 闭区间内，每条任务在创建或重放时均记录 `deadline_at`（默认 **`max(next_run_at, now) + 2h`**，支持环境变量覆盖）。无论在 Step B 唤醒校验、流控虚拟排号越界还是退避重试计算阶段，一旦越过 `deadline_at`，Worker 立即将其通过乐观版本 CAS 写为终态 `DEAD_LETTER`（`last_error = 'TTL_EXPIRED'`）并停止入池，从数学上保证调度环路绝对收敛。
-3. **重试间隔有界且可抖动（指数退避 + 双封顶零头）**：可重试故障按默认策略推进 `next_run_at`，默认最多 6 次尝试（首次投递 + 5 次 `Retry`），5 次 `Retry` 标称间隔为 `5s -> 25s -> 2m05s -> 10m25s -> 30m`（合计约 43 分钟，`Base/Multiplier/Cap` 环境变量可配，`Cap` 默认 `30m`、上限 `24h`）；随机零头按比例与绝对上限双封顶（`FERRY_BACKOFF_JITTER_RATIO` 默认 `0.1`、`FERRY_BACKOFF_JITTER_CAP` 默认 `30s`）。`429/503` 携带的单值 `Retry-After` 提示先封顶至 `3600s` 再向上叠加 `[0, min(hint * ratio, jitter_cap))` 正向零头且不做二次削平；标准指数退避先按 `Cap` 封顶标称值再叠加 `[-maxJitter, +maxJitter)` 双向均衡零头，防止同批失败任务在同一时刻扎堆重试，也避免大量触顶任务被削平到同一毫秒碰撞。
+3. **重试间隔有界且可抖动（指数退避 + 双封顶零头）**：可重试故障按默认策略推进 `next_run_at`，默认最多 6 次尝试（首次投递 + 5 次 `Retry`），5 次 `Retry` 标称间隔为 `5s -> 25s -> 2m05s -> 10m25s -> 30m`（合计约 43 分钟，`Base/Multiplier/Cap` 环境变量可配，`Cap` 默认 `30m`、上限 `24h`）；随机零头按比例与绝对上限双封顶（`FERRY_BACKOFF_JITTER_RATIO` 默认 `0.1`、`FERRY_BACKOFF_JITTER_CAP` 默认 `30s`）。`429/503` 携带的合法单值 `Retry-After` 提示（含 `"0"` 与读响应体期间耗尽的零等待提示，`nil` 才回退指数退避）先封顶至 `3600s` 再向上叠加 `[0, min(hint * ratio, jitter_cap))` 正向零头且不做二次削平；标准指数退避先按 `Cap` 封顶标称值再叠加 `[-maxJitter, +maxJitter)` 双向均衡零头，防止同批失败任务在同一时刻扎堆重试，也避免大量触顶任务被削平到同一毫秒碰撞。
 
 ---
 
@@ -160,10 +172,10 @@
 | 目标操作 / 事件 | 允许的前置状态 | 状态机乐观版本与互斥守卫行为 |
 | :--- | :--- | :--- |
 | Worker 标记投递成功 (`SUCCEEDED`) | `PENDING`、`RETRYING` | 单事务内追加 `task_attempts`（含当前 `replay_count`）并执行 `WHERE id = $1 AND replay_count = $2 AND attempt = $3 AND status IN ('PENDING','RETRYING')`；极端锁超时与取消重叠时跳过状态覆盖但保留真实发生的审计行 |
-| Worker 标记失败重试 (`RETRYING`) | `PENDING`、`RETRYING` | 单事务追加 `task_attempts`、递增 `attempt`、写入退避后的 `next_run_at`（带复合乐观锁条件）；事务提交后仍在锁内复用同一个 `postCtx` 截止时间按提交完成后的剩余等待将 `task_id` 写入 `ferry:delayed`（写失败记 `Warn` 后放锁 Ack，极端断连由 Reconciler 兜底） |
+| Worker 标记失败重试 (`RETRYING`) | `PENDING`、`RETRYING` | 单事务追加 `task_attempts`、递增 `attempt`、写入退避后的 `next_run_at`（带复合乐观锁条件）；事务提交后仍在锁内复用同一个 `lockCtx` 截止时间按提交完成后的剩余等待将 `task_id` 写入 `ferry:delayed`（写失败记 `Warn` 后放锁 Ack，极端断连由 Reconciler 兜底） |
 | Worker 标记死信 (`DEAD_LETTER`) | `PENDING`、`RETRYING` | 不可重试 4xx 或非标准状态码（`UNEXPECTED_HTTP_STATUS`，写 `task_attempts`）、超过 `max_attempts`（优先于 `Deadline` 检查）、算出的下次退避或当前已超 `deadline_at`、或 `Endpoint` 禁用（未发 HTTP 时不写 `task_attempts`）时通过复合乐观锁 CAS 落入，记录 `completed_at` |
 | 手动取消 (`CANCELLED`) | `PENDING`、`RETRYING`（且抢占到 `Execution Lock`） | 自身先执行 `SET NX` 抢占 `Execution Lock`（抢不到说明正在执行，立即返回 `409 Conflict`）；整条持锁链路（抢锁、PG 取消事务、写入固定 `10m` TTL 取消标记 `ferry:delayed:cancelled:<id>` 与清理 `ferry:delayed`/`ferry:delayed:lease`、释放锁）共享同一 `<= min(5s, 0.75 * CancelLockTTL)` 截止时间，PG 单事务内执行 `WHERE id = $1 AND status IN ('PENDING','RETRYING')` 置 `CANCELLED` 并 `DELETE FROM outbox WHERE task_id = $1`（与在途 Outbox Relay 行锁串行），提交后即便客户端断连仍可在剩余锁内截止时间完成延迟池清理与放锁 |
-| 死信重放 (`DEAD_LETTER -> PENDING`) | `DEAD_LETTER` | 单条 `POST /v1/tasks/{id}/replay` 用阻塞 `FOR UPDATE` 行锁串行化并发重放（恰好一个成功、其余 `409 TASK_NOT_REPLAYABLE`）；批量 `POST /v1/dlq/replay` 用 `FOR UPDATE OF tasks SKIP LOCKED` 按 `completed_at ASC, id ASC` 先进死信先重放，单条集合 `UPDATE` 重置 `status='PENDING', attempt=0, replay_count=replay_count+1, next_run_at=now(), deadline_at=now()+default_ttl`，并同事务单条批量写 `outbox`；禁用端点死信只汇总不重放 |
+| 死信重放 (`DEAD_LETTER -> PENDING`) | `DEAD_LETTER` | 单条 `POST /v1/tasks/{id}/replay` 用阻塞 `FOR UPDATE` 行锁串行化并发重放（恰好一个成功、其余 `409 TASK_NOT_REPLAYABLE`），并对 `endpoints` 行加 `FOR SHARE` 共享锁，持锁期间并发禁用被阻塞串行化、提交后按最新版本感知 `ErrEndpointDisabled`；批量 `POST /v1/dlq/replay` 用 `FOR UPDATE OF tasks SKIP LOCKED` 按 `completed_at ASC, id ASC` 先进死信先重放，锁定候选后按去重排序的 `endpoints` 执行 `enabled = TRUE ... FOR SHARE` 复查（仅对仍启用端点的任务执行更新与发件箱写入），单条集合 `UPDATE` 重置 `status='PENDING', attempt=0, replay_count=replay_count+1, next_run_at=now(), deadline_at=now()+default_ttl`，并同事务单条批量写 `outbox`；禁用端点死信只汇总不重放 |
 
 ---
 
@@ -291,9 +303,9 @@ CREATE TRIGGER outbox_notify_trg
 | 故障场景 | 破坏面与直接后果 | Ferry 逐跳自愈与保护机制 |
 | :--- | :--- | :--- |
 | **1. PG 写完任务与 Outbox，未推 Kafka 前 API/Relay 宕机** | 任务已返回 `202 Accepted`，但 Kafka `ferry.tasks.ready` 无消息 | `outbox` 行与 `tasks` 行在同一 PG 事务提交；任意存活或重启后的 `ferry-server` Relay 协程通过 `500ms` 兜底定时器执行 `FOR UPDATE SKIP LOCKED`（绑 `5s` 硬超时）捞起该记录推入 Kafka 并物理删除 `outbox` |
-| **2. Redis 不可用（分两阶段）** | ① **断连拒绝服务期间**：无法读/写熔断、限流、信号量与 `ferry:delayed`；<br>② **宕机重启内存清空后**：ZSet 倒计时任务全部蒸发 | ① **断连期间双通道隔离与 Fail-Safe**：`ferry-server /readyz` 仅以 PG 与停机排空态作为 `503` 摘流硬条件（Kafka/Redis 断连保持 `200` 并返回 `status=degraded`），入口 `POST /v1/tasks` 只依赖 PG 照常接单；Outbox 立即通道（`deliver_at <= now()`）完全不碰 Redis 照常直推 Kafka，延迟通道独立退避不堵队头；Worker 检测到连续 Redis 失败立即**暂停拉取 Kafka** 并让出 `/readyz`；<br>② **清空恢复后自愈**：`60s` PG Reconciler 游标循环扫完 `next_run_at < now()-60s` 且不在 Redis 中的在途任务，通过 `ZADD NX` 批量回灌延迟池恢复转发，做到**零丢单** |
+| **2. Redis 不可用（分两阶段）** | ① **断连拒绝服务期间**：无法读/写熔断、限流、信号量与 `ferry:delayed`；<br>② **宕机重启内存清空后**：ZSet 倒计时任务全部蒸发 | ① **断连期间双通道隔离与 Fail-Safe**：`ferry-server /readyz` 仅以 PG 与停机排空态作为 `503` 摘流硬条件（Kafka/Redis 断连保持 `200` 并返回 `status=degraded`），入口 `POST /v1/tasks` 只依赖 PG 照常接单；Outbox 立即通道（`deliver_at <= now()`）完全不碰 Redis 照常直推 Kafka，延迟通道独立退避不堵队头，LISTEN 专用 PG 连接每 30s 空闲 Ping 探活、死链在一个探活周期内销毁并自动重建；Worker 检测到连续 Redis 失败立即**暂停拉取 Kafka** 并让出 `/readyz`；<br>② **清空恢复后自愈**：`60s` PG Reconciler 游标循环扫完 `next_run_at < now()-60s` 且不在 Redis 中的在途任务，通过 `ZADD NX` 批量回灌延迟池恢复转发，做到**零丢单** |
 | **3. 下游持续超时（10s）或 5xx 风暴** | 单慢接口占满全局 HTTP 协程或制造空转风暴（Noisy Neighbor） | 1. 前 `max_concurrency` 个在途请求触发超时，连续可重试失败达 `circuit_threshold`（默认 `30`）后 `ferry:cb:<ep>` 切为 `OPEN 30s`（收到 `429 Retry-After` 同样推迟 Endpoint 冷却窗口）；<br>2. 后续到达的同 Endpoint 任务在 `admit_endpoint.lua` 微秒级被拒，不增 `attempt`，按 `1/rate_limit_qps` 虚拟排号游标 `next_free_ms` 均匀摊开写回 `ferry:delayed`，既释放 Worker 协程又消除高频空转；<br>3. 冷却后放行 **1 个带过期保护**的 `HALF_OPEN` 试探请求，通则恢复 `CLOSED`，不通继续 `OPEN`；超 `max_attempts` 或 `deadline_at` 安全落入 `DEAD_LETTER`，恢复后经 `POST /v1/dlq/replay` 平滑重放 |
-| **4. Worker 收到 `SIGTERM` 优雅停机** | 在途 HTTP 请求被腰斩、已发完的 Offset 未提交、未发完的却先提交了 Offset | 1. 收到 `SIGTERM` 立即将 `/readyz` 置为 `503`（通知外部摘流）并停止从 Kafka `Poll` 新消息；<br>2. 等待 `WaitGroup` 排空所有正在执行 HTTP 请求的协程（设置 `25s` 优雅上限），让其完整写完 `task_attempts` 与 `tasks` 状态，调用 `CompleteDelivery` 归还并发槽位并核对持有人 token 释放执行锁；<br>3. 仅提交已完整处理的连续 Kafka Offset 后关闭连接退出；<br>4. 若超过 `25s` 仍未排空被迫退出，未提交 Offset 的消息在 Kafka Rebalance 后重发，且旧槽位将在 `timeout_ms + 5s` 自动过期释放 |
+| **4. Worker 收到 `SIGTERM` 优雅停机** | 在途 HTTP 请求被腰斩、已发完的 Offset 未提交、未发完的却先提交了 Offset | 1. 收到 `SIGTERM` 立即将 `/readyz` 置为 `503`（通知外部摘流）并停止从 Kafka `Poll` 新消息；<br>2. 等待 `WaitGroup` 排空所有正在执行 HTTP 请求的协程（设置 `25s` 优雅上限），让其完整写完 `task_attempts` 与 `tasks` 状态，核对持有人 token 释放执行锁；<br>3. 仅提交已完整处理的连续 Kafka Offset 后关闭连接退出；运行期偶发 PG/Redis 报错的在途消息**先放锁再 Ack** 释放 `offsetTracker` 队头连续水位（任务由 `60s` Reconciler 兜底补回），绝不冻死分区提交水位；<br>4. 若超过 `25s` 仍未排空，`drainCtx` 取消经 `httpCtx` 立即打断慢 HTTP 请求，但内部结算 `lockCtx` 与取消连坐解耦（受 `5s` 与统一锁预算 `lockDeadline` 双封顶），仍完整落库 `task_attempts` 审计、排入延迟池并放锁 Ack 提交位移；停机取消下结算自身报错的消息不 Ack，未提交 Offset 在 Kafka Rebalance 后重发，旧槽位将在 `timeout_ms + 5s` 自动过期释放 |
 | **5. Worker 执行中遭遇 `kill -9` / OOM 强杀** | 未能执行清理并发槽位与删锁逻辑，且重平衡消息可能撞上未过期旧锁 | `ferry:inflight:<ep>` 槽位与 `HALF_OPEN` 试探名额均携带到期时间戳自动失效回收；新 Worker 收到重平衡消息若遇旧 `Execution Lock` 尚未过期，先查 PG 排除终态，活跃态再通过原子 Lua 校验取消标记后在延迟池写入保底唤醒点（若池中仅剩 Forwarder 临时租约则覆盖并删掉租约记录）再确认 Offset，锁过期后立即无缝续接，**绝不死锁或漏单** |
 | **6. 下游已业务处理成功，但回传 `200 OK` 时断网** | Ferry 判定网络超时并按退避规则重新投递 | 遵循网络投递“至少一次”客观定理，每次投递强制携带同一 `X-Ferry-Task-ID` 与 `X-Ferry-Signature`，下游以 `X-Ferry-Task-ID` 为幂等键去重，保证业务结果“精确一次” |
 

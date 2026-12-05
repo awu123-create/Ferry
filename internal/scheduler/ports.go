@@ -57,8 +57,8 @@ type ReconcileStore interface {
 	) (int, error)
 }
 
-// ReconcileQueue 定义后台 Reconciliation 管道探活延迟池状态与原子补回遗失 Task 的缓存接口。
+// ReconcileQueue 定义后台 Reconciliation 管道探活延迟池状态与原子修复候选 Task 的缓存接口。
 type ReconcileQueue interface {
 	InspectDelayedTasks(ctx context.Context, taskIDs []uuid.UUID) ([]domain.DelayedTaskState, error)
-	RestoreDelayedBatch(ctx context.Context, taskIDs []uuid.UUID) (int, error)
+	RestoreDelayedBatch(ctx context.Context, candidates []domain.ReconcileCandidate) (int, error)
 }
