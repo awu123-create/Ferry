@@ -480,13 +480,14 @@ func TestStore_ReplayDeadLettersSkipLockedAndTruncation(t *testing.T) {
 		}
 	})
 
-	t.Run("endpoints_row_lock_does_not_block_batch_replay", func(t *testing.T) {
-		ep := mustCreateTestEndpoint(t, env.store, "skip-locked-endpoint-only")
+	t.Run("endpoint_row_lock_serializes_batch_replay_until_released", func(t *testing.T) {
+		ep := mustCreateTestEndpoint(t, env.store, "share-endpoint-only")
 
 		t0 := replayAt.Add(-2 * time.Minute)
-		dl1 := insertTaskRow(t, raw, ep.ID, "dl-ep-locked-1", "DEAD_LETTER", t0, t0, &t0)
+		dl1 := insertTaskRow(t, raw, ep.ID, "dl-ep-share-locked-1", "DEAD_LETTER", t0, t0, &t0)
 
-		// 外部事务锁住 endpoints 行（FOR NO KEY UPDATE）：批量重放只锁 tasks 表，不得被阻塞。
+		// 外部事务先锁住 endpoints 行（FOR NO KEY UPDATE）未提交：批量重放的 FOR SHARE 复查被阻塞串行化，
+		// 直至外部事务回滚放行后才完成重放。
 		lockTx, err := raw.BeginTx(ctx, nil)
 		if err != nil {
 			t.Fatalf("begin external endpoint lock tx: %v", err)
@@ -499,19 +500,41 @@ func TestStore_ReplayDeadLettersSkipLockedAndTruncation(t *testing.T) {
 			t.Fatalf("external endpoint lock query failed: %v", err)
 		}
 
-		replayCtx, cancelReplay := context.WithTimeout(ctx, 5*time.Second)
-		defer cancelReplay()
-		res, err := env.store.ReplayDeadLetters(replayCtx, domain.DeadLetterReplayFilter{}, 2*time.Hour, replayAt)
-		if err != nil {
-			t.Fatalf("ReplayDeadLetters must not block on endpoints row lock: %v", err)
+		type replayOutcome struct {
+			res domain.DeadLetterReplayResult
+			err error
 		}
-		if !equalIDs(res.TaskIDs, []uuid.UUID{dl1}) {
-			t.Fatalf("expected dead letter replayed under endpoint row lock, got %v", res.TaskIDs)
+		outCh := make(chan replayOutcome, 1)
+		release := make(chan struct{})
+		go func() {
+			res, err := env.store.ReplayDeadLetters(ctx, domain.DeadLetterReplayFilter{}, 2*time.Hour, replayAt)
+			outCh <- replayOutcome{res: res, err: err}
+			close(release)
+		}()
+
+		// 持锁期间重放不得完成。
+		select {
+		case out := <-outCh:
+			t.Fatalf("ReplayDeadLetters must block on endpoints row lock, got res=%+v err=%v", out.res, out.err)
+		case <-time.After(300 * time.Millisecond):
 		}
 
 		if err := lockTx.Rollback(); err != nil {
 			t.Fatalf("rollback external endpoint lock tx: %v", err)
 		}
+
+		select {
+		case out := <-outCh:
+			if out.err != nil {
+				t.Fatalf("ReplayDeadLetters failed after endpoint lock release: %v", out.err)
+			}
+			if !equalIDs(out.res.TaskIDs, []uuid.UUID{dl1}) {
+				t.Fatalf("expected dead letter replayed after endpoint lock release, got %v", out.res.TaskIDs)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for replay after endpoint lock release")
+		}
+		<-release
 	})
 
 	t.Run("concurrent_batches_do_not_block_and_split_rows", func(t *testing.T) {

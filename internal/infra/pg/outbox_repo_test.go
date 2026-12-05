@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/awu123-create/ferry/internal/infra/pg"
+
 	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
@@ -374,4 +376,136 @@ func TestStore_ClaimAndDispatchOutboxRejectsInvalidArguments(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected error for ctx without deadline on delayed channel")
 	}
+}
+
+// findListenerPID 轮询捕获 LISTEN 专用连接的后端进程：完成 LISTEN 注册后其 query 列先显示
+// 'LISTEN ...'，随后每个空闲探活周期被 pgx 的 '-- ping' 语句覆盖，两者都唯一标识该后端；
+// exclude 用于跳过已被终止但行尚未从 pg_stat_activity 消失的旧后端。
+func findListenerPID(t *testing.T, db *sql.DB, exclude ...int64) int64 {
+	t.Helper()
+	var pid int64
+	waitForCond(t, 5*time.Second, "outbox listener backend visible in pg_stat_activity", func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		rows, err := db.QueryContext(ctx, `
+			SELECT pid FROM pg_stat_activity
+			WHERE datname = current_database() AND pid <> pg_backend_pid()
+			  AND (query LIKE 'LISTEN%' OR query = '-- ping')
+			ORDER BY pid ASC
+		`)
+		if err != nil {
+			return false
+		}
+		defer func() {
+			_ = rows.Close()
+		}()
+		for rows.Next() {
+			var candidate int64
+			if err := rows.Scan(&candidate); err != nil {
+				return false
+			}
+			blocked := false
+			for _, old := range exclude {
+				if candidate == old {
+					blocked = true
+					break
+				}
+			}
+			if blocked {
+				continue
+			}
+			pid = candidate
+			return true
+		}
+		return false
+	})
+	return pid
+}
+
+func TestStore_OutboxListenerPingKeepaliveAndDeadBackendRecovery(t *testing.T) {
+	env := setupIsolatedPG(t)
+	raw := openReplayRawConn(t, env)
+	store := env.store
+	pg.SetOutboxListenerPingInterval(store, 50*time.Millisecond)
+	ctx := context.Background()
+
+	// 1. 建立监听连接：空闲期间周期 Ping 不产生误断，跨约 8 个探活周期后仍能正常接收 NOTIFY。
+	listenerCtx, cancelListener := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelListener()
+	notifyErr := make(chan error, 1)
+	go func() {
+		notifyErr <- store.WaitForOutboxNotification(listenerCtx)
+	}()
+
+	listenerPID := findListenerPID(t, raw)
+
+	// 空闲静默约 8 个探活周期：期间不得误报错误或误销毁连接。
+	time.Sleep(400 * time.Millisecond)
+	select {
+	case err := <-notifyErr:
+		t.Fatalf("listener falsely disconnected during idle keepalive periods: %v", err)
+	default:
+	}
+
+	if _, err := raw.ExecContext(ctx, "SELECT pg_notify('ferry_outbox', '')"); err != nil {
+		t.Fatalf("pg_notify failed: %v", err)
+	}
+	select {
+	case err := <-notifyErr:
+		if err != nil {
+			t.Fatalf("expected notification received on surviving listener connection, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for notification on surviving listener connection")
+	}
+
+	// 2. 杀死监听后端：探活周期内自动探知死链并返回错误触发 runListener 重建。
+	killedCtx, cancelKilled := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelKilled()
+	killedErr := make(chan error, 1)
+	go func() {
+		killedErr <- store.WaitForOutboxNotification(killedCtx)
+	}()
+	// 存活连接被下一轮复用：后端进程保持不变。
+	killedPID := findListenerPID(t, raw)
+	if killedPID != listenerPID {
+		t.Fatalf("expected surviving listener backend %d to be reused, got pid %d", listenerPID, killedPID)
+	}
+
+	if _, err := raw.ExecContext(ctx, "SELECT pg_terminate_backend($1)", killedPID); err != nil {
+		t.Fatalf("pg_terminate_backend failed: %v", err)
+	}
+	select {
+	case err := <-killedErr:
+		if err == nil {
+			t.Fatal("expected error after listener backend was terminated")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out detecting dead listener backend via keepalive ping")
+	}
+
+	// 3. 重建连接并成功接收后续 NOTIFY。
+	rebuiltCtx, cancelRebuilt := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelRebuilt()
+	rebuiltErr := make(chan error, 1)
+	go func() {
+		rebuiltErr <- store.WaitForOutboxNotification(rebuiltCtx)
+	}()
+	// 重建必须换了一条新连接（新后端进程），排除已终止旧后端的残留行。
+	if rebuiltPID := findListenerPID(t, raw, listenerPID, killedPID); rebuiltPID == killedPID {
+		t.Fatalf("expected rebuilt listener to use a fresh backend, got same pid %d", rebuiltPID)
+	}
+
+	if _, err := raw.ExecContext(ctx, "SELECT pg_notify('ferry_outbox', '')"); err != nil {
+		t.Fatalf("pg_notify after rebuild failed: %v", err)
+	}
+	select {
+	case err := <-rebuiltErr:
+		if err != nil {
+			t.Fatalf("expected notification on rebuilt listener connection, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for notification on rebuilt listener connection")
+	}
+
 }
