@@ -41,6 +41,18 @@ jobs:
       - name: Run unit tests
         run: make test
 
+      - name: Fuzz smoke domain.NewTaskHeaders
+        run: go test -run '^$' -fuzz '^FuzzNewTaskHeaders$' -fuzztime=3s ./internal/domain
+
+      - name: Fuzz smoke domain.ComputeRequestSHA256
+        run: go test -run '^$' -fuzz '^FuzzComputeRequestSHA256$' -fuzztime=3s ./internal/domain
+
+      - name: Fuzz smoke httpclient.SanitizeUTF8
+        run: go test -run '^$' -fuzz '^FuzzSanitizeUTF8$' -fuzztime=3s ./internal/infra/httpclient
+
+      - name: Fuzz smoke httpclient.ParseRetryAfter
+        run: go test -run '^$' -fuzz '^FuzzParseRetryAfter$' -fuzztime=3s ./internal/infra/httpclient
+
       - name: Build cmd binaries
         run: make build
 

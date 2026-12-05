@@ -48,6 +48,15 @@ linters:
         - pattern: '^zap\.Logger\.Sugar$'
           pkg: '^go\.uber\.org/zap$'
           msg: "(*zap.Logger).Sugar is forbidden; use structured zap.Field"
+        - pattern: '^gorm\.DB\.(AutoMigrate|Migrator)$'
+          pkg: '^gorm\.io/gorm$'
+          msg: "schema changes must ship as Goose SQL migrations under migrations/ (applied via RunMigrations); never auto-migrate at runtime"
+        - pattern: '^kgo\.(AutoCommitMarks|AutoCommitInterval|AutoCommitCallback)$'
+          pkg: '^github\.com/twmb/franz-go/pkg/kgo$'
+          msg: "auto-commit breaks the continuous-watermark guarantee; build the reader with kgo.DisableAutoCommit() and commit via ReadyReader.CommitCompleted"
+        - pattern: '^kgo\.Client\.(MarkCommitRecords|CommitUncommittedOffsets)$'
+          pkg: '^github\.com/twmb/franz-go/pkg/kgo$'
+          msg: "mark-commit APIs pair with auto-commit; use kgo.DisableAutoCommit() and commit continuous watermarks via ReadyReader.CommitCompleted"
     nolintlint:
       require-explanation: true
       require-specific: true

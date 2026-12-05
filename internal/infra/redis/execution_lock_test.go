@@ -49,7 +49,42 @@ func openTestRedis(t *testing.T) *redis.Client {
 	t.Cleanup(func() {
 		_ = client.Close()
 	})
+	// 注册晚于 Close（LIFO 先执行）：收尾断言临时键全部带有限 TTL 后才关连接。
+	t.Cleanup(func() {
+		assertNoPermanentResidueKeys(t, client)
+	})
 	return client
+}
+
+// assertNoPermanentResidueKeys 扫描当前测试 DB 的全部残留键：除常驻 ferry:delayed (ZSET) 与
+// ferry:delayed:lease (HASH) 外，任何临时协调/防重键（执行锁、取消标记等）在 noeviction 实例上
+// 必须带有限 TTL（PTTL > 0），严禁出现 PTTL == -1 的永不过期死键。
+// 在 t.Cleanup 中注册于 client.Close 之前（LIFO 先执行），或在收尾 FlushDB 前直接调用。
+func assertNoPermanentResidueKeys(t *testing.T, client *redis.Client) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rdb := redis.RawClient(client)
+	keys, err := rdb.Keys(ctx, "*").Result()
+	if err != nil {
+		t.Fatalf("scan residue keys failed: %v", err)
+	}
+	for _, key := range keys {
+		if key == "ferry:delayed" || key == "ferry:delayed:lease" {
+			continue
+		}
+		pttl, pttlErr := rdb.PTTL(ctx, key).Result()
+		if pttlErr != nil {
+			t.Fatalf("PTTL %s failed: %v", key, pttlErr)
+		}
+		if pttl == -2 {
+			// 扫描与探测之间该键已自然过期消失，不是死键。
+			continue
+		}
+		if pttl <= 0 {
+			t.Fatalf("residue key %s has no bounded TTL (PTTL=%v); permanent keys are forbidden on the noeviction instance", key, pttl)
+		}
+	}
 }
 
 func TestExecutionLock_AcquireMutexExtendAndOwnerRelease(t *testing.T) {

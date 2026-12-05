@@ -18,6 +18,8 @@ func openCleanDelayedRedis(t *testing.T) *redis.Client {
 	client := openTestRedis(t)
 
 	flush := func() {
+		// FlushDB 前先校验：残留临时键必须全部带有限 TTL，严禁把无 TTL 死键静默冲掉。
+		assertNoPermanentResidueKeys(t, client)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := redis.RawClient(client).FlushDB(ctx).Err(); err != nil {
