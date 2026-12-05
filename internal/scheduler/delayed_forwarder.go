@@ -22,8 +22,7 @@ type DelayedForwarderConfig struct {
 }
 
 // DelayedForwarder 定期从 Redis 延迟池取出到期任务并续上 Schedule Lease，
-// 等批量发往 Kafka 确认成功后再把租约未变的成员从延迟池删掉
-// （见 docs/adr/0003-redis-zset-lease-and-pg-reconciler.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
+// 等批量发往 Kafka 确认成功后再把租约未变的成员从延迟池删掉。
 type DelayedForwarder struct {
 	log       *zap.Logger
 	queue     DelayedQueue

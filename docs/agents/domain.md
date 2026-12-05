@@ -7,23 +7,9 @@
 ## 探索代码前先读这些文件
 
 - 根目录 **`GLOSSARY.md`**：统一语言（Ubiquitous Language）与禁用同义词表。
-- **`docs/adr/`**：阅读与当前改动区域相关的架构决策记录（ADR）。
+- **`docs/ARCHITECTURE.md`**：三组件职责边界、五态状态机契约与核心选型理由。
 
-若其中某个文件暂不存在，**静默继续**，不要提醒缺失，也不要主动建议提前补全。`/domain-modeling`（经由 `/grill-with-docs` 与 `/improve-codebase-architecture` 触发）会在术语或决策真正敲定时按需创建。
-
-## 目录结构
-
-单上下文仓库结构：
-
-```
-/
-├── GLOSSARY.md
-├── docs/adr/
-│   ├── 0001-unified-http-task-delivery-model.md
-│   └── 0002-transactional-outbox-batch-relay.md
-├── cmd/
-└── go.mod
-```
+若其中某个文件暂不存在，**静默继续**，不要提醒缺失，也不要主动建议提前补全。`/domain-modeling` 会在术语或决策真正敲定时按需更新。
 
 ## 遵守词汇表用语
 
@@ -31,8 +17,8 @@
 
 若所需的领域概念尚未出现在 `GLOSSARY.md` 中，说明可能正在引入项目未约定的新词（需先审视是否复用已有概念），或确实存在领域建模空白（记录下来交由 `/domain-modeling` 处理）。
 
-## 显式标注 ADR 冲突
+## 显式标注架构契约冲突
 
-如果输出方案与已有 ADR 相矛盾，必须显式标出而非静默覆盖：
+如果输出方案与 `docs/ARCHITECTURE.md` 记录的持久化状态机、并发围栏或选型契约相矛盾，必须显式标出而非静默覆盖：
 
-> _与 [ADR-0001](../adr/0001-unified-http-task-delivery-model.md)（统一 HTTP 任务投递模型）冲突，值得重新讨论的原因：…_
+> _与 `docs/ARCHITECTURE.md`（如“发送后单事务写库”结算契约）冲突，值得重新讨论的原因：…_

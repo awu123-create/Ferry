@@ -27,10 +27,9 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Check formatting, ADR numbering, and scripts
+      - name: Check formatting and scripts
         run: |
           make fmt-check
-          make check-adr
           shellcheck --version
           make check-scripts
 
@@ -71,11 +70,8 @@ jobs:
       - name: Run integration tests
         run: make test-integration
 
-      - name: Run Milestone 1 black-box verification
-        run: timeout 120 env SKIP_TESTS=1 make verify-m1
-
-      - name: Run Milestone 2 black-box verification
-        run: timeout 180 env SKIP_TESTS=1 make verify-m2
+      - name: Run end-to-end black-box verification
+        run: timeout 240 env SKIP_TESTS=1 make verify
 
       - name: Tear down services
         if: always()

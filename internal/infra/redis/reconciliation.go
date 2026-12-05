@@ -21,9 +21,6 @@ import (
 //     把分数收敛到 max(redis_now_ms, deadline_ms)：
 //     - Deadline 已过 -> 拉回 redis_now_ms 立即唤醒，交 Worker 转入 DEAD_LETTER (TTL_EXPIRED)；
 //     - Deadline 未到但池中排期越过了它 -> 收拢到 ceil_ms(DeadlineAt)，绝不提前拉到 now 误发 HTTP。
-//
-// 见 docs/adr/0003-redis-zset-lease-and-pg-reconciler.md 与
-// docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md。
 var restoreDelayedScript = goredis.NewScript(`
 	local t = redis.call("TIME")
 	local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)

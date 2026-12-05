@@ -60,7 +60,7 @@ func (s *Store) ListReconcileCandidates(
 
 // AlignReconciledNextRunAt 在单个事务内逐条执行乐观条件更新，把仍在途任务的
 // next_run_at 向后对齐到延迟池中的正式排期时间。RowsAffected == 0 说明并发期间
-// 状态或排期已变迁，正常跳过不报错（见 docs/adr/0003-redis-zset-lease-and-pg-reconciler.md）。
+// 状态或排期已变迁，正常跳过不报错。
 func (s *Store) AlignReconciledNextRunAt(
 	ctx context.Context,
 	alignments []domain.TaskNextRunAlignment,

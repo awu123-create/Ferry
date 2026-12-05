@@ -30,9 +30,7 @@ type ReconcilerConfig struct {
 // 池中排期晚于 PG NextRunAt 且仍在 Deadline 内时向后对齐持久化排期防止头部饿死；
 // 已遗失且无活跃 Execution Lock 的任务按 Redis 当前时间 ZADD NX 补回延迟池交由 Forwarder 转发；
 // 池中排期越过 DeadlineAt 时按 Redis 当前时间与 ceil_ms(DeadlineAt) 收拢分数——
-// 截止已过立即唤醒交 Worker 转 DEAD_LETTER (TTL_EXPIRED)，截止未到收拢到期点绝不提前误发 HTTP
-// （见 docs/adr/0003-redis-zset-lease-and-pg-reconciler.md 与
-// docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
+// 截止已过立即唤醒交 Worker 转 DEAD_LETTER (TTL_EXPIRED)，截止未到收拢到期点绝不提前误发 HTTP。
 type Reconciler struct {
 	log   *zap.Logger
 	store ReconcileStore

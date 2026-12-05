@@ -61,7 +61,7 @@ var (
 	`)
 
 	// claimDelayedScript 用 Redis 自己的当前时间取出一批到期任务，把它们的执行时间往后推 lease_ms 作为 Schedule Lease，
-	// 并把租约到期时间记进 ferry:delayed:lease（见 docs/adr/0003-redis-zset-lease-and-pg-reconciler.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
+	// 并把租约到期时间记进 ferry:delayed:lease。
 	claimDelayedScript = goredis.NewScript(`
 		local t = redis.call("TIME")
 		local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
@@ -86,7 +86,7 @@ var (
 	`)
 
 	// ackDelayedScript 只有在租约表里的记录和延迟池里的分数都还等于本轮租约时间时，才真正删除成员；
-	// 只要中途有 Worker 改写了新的执行时间或接管了保底唤醒，这里就不会误删（见 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
+	// 只要中途有 Worker 改写了新的执行时间或接管了保底唤醒，这里就不会误删。
 	ackDelayedScript = goredis.NewScript(`
 		local expected = tonumber(ARGV[1])
 		local removed = 0
@@ -110,7 +110,6 @@ var (
 	//   - 任务不在延迟池里，或者池里留着的只是 Forwarder 转发途中临时续的租约：直接写成这次算出的唤醒时间，并删掉租约记录，
 	//     免得 Forwarder 随后清理租约时顺手把它删丢；
 	//   - 任务已经在延迟池里且不是临时租约（说明别人已经写好了正式的下次执行时间）：保持原时间不动
-	// （见 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
 	deferContendedTaskScript = goredis.NewScript(`
 		local member = ARGV[1]
 		if redis.call("EXISTS", KEYS[4]) == 1 then

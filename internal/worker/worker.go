@@ -128,8 +128,7 @@ func (w *Worker) Ready() bool {
 	return w.ready.Load()
 }
 
-// Run 持续拉取就绪票据、受控并发投递，并在 ctx 取消时等待在途请求安全排空
-// （详见 docs/adr/0006-tech-stack-and-engineering-tooling.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
+// Run 持续拉取就绪票据、受控并发投递，并在 ctx 取消时等待在途请求安全排空。
 func (w *Worker) Run(ctx context.Context) error {
 	// 使用与停止信号分离的 drainCtx，确保收到 SIGTERM 后在途 HTTP 投递仍能完整落库并放锁。
 	drainCtx, cancelDrain := context.WithCancel(context.Background())
@@ -241,8 +240,7 @@ pollLoop:
 	return nil
 }
 
-// ProcessDelivery 对单条就绪任务句柄执行 Step A~E 全流程处理
-// （详见 docs/adr/0007-tactical-ddd-and-deep-module-seams.md 与 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
+// ProcessDelivery 对单条就绪任务句柄执行 Step A~E 全流程处理。
 //
 // Ack 收口统一在这里决定：内层 processDeliveryOnce 的 defer 已先释放 Execution Lock，
 // 回到本方法后再确认 Kafka 消费，严格保持“先放锁、再 Ack”不变量；
@@ -283,8 +281,7 @@ func (w *Worker) processDeliveryOnce(ctx context.Context, delivery domain.ReadyD
 	}
 	if !acquired {
 		// 别的 Worker 或取消接口正占着这把锁：先查一次 PG，如果任务不存在或已经结束就直接确认消费、零次写 Redis；
-		// 还在进行中才写回延迟池（Lua 脚本里会再检查取消标记，防止取消后的迟写污染延迟池）
-		// （见 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
+		// 还在进行中才写回延迟池（Lua 脚本里会再检查取消标记，防止取消后的迟写污染延迟池）。
 		task, getErr := w.tasks.GetTask(preCtx, delivery.TaskID)
 		if getErr != nil && !errors.Is(getErr, domain.ErrTaskNotFound) {
 			return fmt.Errorf("load contended task: %w", getErr)
@@ -305,8 +302,7 @@ func (w *Worker) processDeliveryOnce(ctx context.Context, delivery domain.ReadyD
 // runLockedDelivery 在已持有 Execution Lock 的前提下执行 Step B ~ Step E 全流程：
 // 续期前共享 preCtx 截止时间（< 15s），续期成功后切换为 lockDeadline（epTimeout + 0.75 * LockGrace < deliveryLockTTL）；
 // 利用 Go 返回前必先执行 defer 的特性，确保正常结束时先释放锁再回到外层确认 Kafka 消费；
-// 若业务已完成但收尾放锁偶发报错，只记 Warn 交由短锁 TTL 自然过期，不阻断外层 Ack，避免卡死 Kafka 分区提交水位
-// （见 docs/adr/0008-concurrency-fencing-and-flow-control-hardening.md）。
+// 若业务已完成但收尾放锁偶发报错，只记 Warn 交由短锁 TTL 自然过期，不阻断外层 Ack，避免卡死 Kafka 分区提交水位。
 func (w *Worker) runLockedDelivery(parentCtx, preCtx context.Context, taskID uuid.UUID, token string) error {
 	activeLockDeadline, _ := preCtx.Deadline()
 	defer func() {
