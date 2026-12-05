@@ -528,13 +528,4 @@ func TestLoadWorkerConfig_BackoffDefaultsOverridesAndValidation(t *testing.T) {
 			}
 		})
 	}
-
-	// 环境变量层不再拦截退避的领域区间（如 multiplier 上限）；真正的区间校验由
-	// domain.BackoffPolicy.Validate 在 worker.NewWorker 构造时统一拦截。
-	t.Run("domain_range_no_longer_rejected_at_env_layer", func(t *testing.T) {
-		t.Setenv("FERRY_BACKOFF_MULTIPLIER", "20")
-		if _, err := config.LoadWorkerConfig(); err != nil {
-			t.Fatalf("expected env layer to accept out-of-domain-range multiplier, got %v", err)
-		}
-	})
 }

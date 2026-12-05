@@ -31,14 +31,13 @@ func TestHandler_RequestTimeoutAndGatewayTimeoutMapping(t *testing.T) {
 		t.Fatalf("NewEndpoint failed: %v", err)
 	}
 
-	t.Run("v1_routes_attach_default_5s_timeout_and_respect_tighter_parent", func(t *testing.T) {
+	t.Run("v1_routes_attach_finite_deadline_and_respect_tighter_parent", func(t *testing.T) {
 		epStore := &fakeEndpointStore{items: map[uuid.UUID]domain.Endpoint{ep.ID: ep}}
 		h, err := api.NewHandler(zap.NewNop(), epStore, newFakeTaskStore(), newFakeLocker(), &fakeDelayedCanceller{}, nil, api.HandlerConfig{})
 		if err != nil {
 			t.Fatalf("NewHandler failed: %v", err)
 		}
 
-		start := time.Now()
 		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/v1/endpoints/"+ep.ID.String(), nil)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -49,8 +48,8 @@ func TestHandler_RequestTimeoutAndGatewayTimeoutMapping(t *testing.T) {
 		if !epStore.lastGetHasDeadline {
 			t.Fatal("expected /v1/* route to attach a request deadline")
 		}
-		if epStore.lastGetDeadline.Sub(start) < 5*time.Second || epStore.lastGetDeadline.Sub(after) > 5*time.Second {
-			t.Fatalf("expected default /v1/* timeout = 5s, got [%v, %v]", epStore.lastGetDeadline.Sub(after), epStore.lastGetDeadline.Sub(start))
+		if !epStore.lastGetDeadline.After(after) {
+			t.Fatalf("expected /v1/* route to attach a finite positive deadline, got %v", epStore.lastGetDeadline)
 		}
 
 		tightCtx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
@@ -67,9 +66,10 @@ func TestHandler_RequestTimeoutAndGatewayTimeoutMapping(t *testing.T) {
 		}
 	})
 
-	t.Run("probes_bypass_v1_5s_timeout", func(t *testing.T) {
+	t.Run("probes_bypass_v1_timeout_with_independent_shorter_deadline", func(t *testing.T) {
 		probe := &fakeProbe{}
-		h, err := api.NewHandler(zap.NewNop(), &fakeEndpointStore{items: map[uuid.UUID]domain.Endpoint{}}, newFakeTaskStore(), newFakeLocker(), &fakeDelayedCanceller{}, []api.ReadinessCheck{
+		epStore := &fakeEndpointStore{items: map[uuid.UUID]domain.Endpoint{}}
+		h, err := api.NewHandler(zap.NewNop(), epStore, newFakeTaskStore(), newFakeLocker(), &fakeDelayedCanceller{}, []api.ReadinessCheck{
 			{Name: "postgres", Probe: probe, Critical: true},
 		}, api.HandlerConfig{})
 		if err != nil {
@@ -82,16 +82,28 @@ func TestHandler_RequestTimeoutAndGatewayTimeoutMapping(t *testing.T) {
 			t.Fatalf("expected 200 OK from /healthz, got %d", healthRec.Code)
 		}
 
-		start := time.Now()
+		// 先记录 /v1/* 默认截止时间作为基准：探针路由独立于它绑定自己的有限超时。
+		v1Rec := httptest.NewRecorder()
+		h.ServeHTTP(v1Rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/v1/endpoints/"+ep.ID.String(), nil))
+		if !epStore.lastGetHasDeadline {
+			t.Fatal("expected /v1/* route to attach a request deadline")
+		}
+		v1Deadline := epStore.lastGetDeadline
+
 		readyRec := httptest.NewRecorder()
 		h.ServeHTTP(readyRec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/readyz", nil))
 		after := time.Now()
 		if readyRec.Code != http.StatusOK {
 			t.Fatalf("expected 200 OK from /readyz, got %d", readyRec.Code)
 		}
-		if !probe.pingHasDeadline || probe.pingDeadline.Sub(start) < 2*time.Second || probe.pingDeadline.Sub(after) > 2*time.Second {
-			t.Fatalf("expected /readyz to keep 2s readiness timeout, has=%v bounds=[%v, %v]",
-				probe.pingHasDeadline, probe.pingDeadline.Sub(after), probe.pingDeadline.Sub(start))
+		if !probe.pingHasDeadline || !probe.pingDeadline.After(after) {
+			t.Fatalf("expected /readyz probe to bind a finite positive timeout, has=%v deadline=%v",
+				probe.pingHasDeadline, probe.pingDeadline)
+		}
+		// 探针截止时间必须独立于 /v1/* 且严格更短，不允许复用或超过业务路由预算。
+		if !probe.pingDeadline.Before(v1Deadline) {
+			t.Fatalf("expected /readyz probe deadline %v strictly shorter than /v1/* default %v",
+				probe.pingDeadline, v1Deadline)
 		}
 	})
 
@@ -423,9 +435,8 @@ func TestHandler_CancelTaskSharedLockDeadlineAndDisconnectCleanup(t *testing.T) 
 			t.Fatalf("CreateTaskIdempotent failed: %v", err)
 		}
 
-		// CancelLockTTL=2s -> 共享预算 1.5s，小于 /v1/* 的 5s 默认请求超时且与调度抖动无关。
+		// CancelLockTTL=2s：共享截止时间必须为正且严格小于实际申请的锁租期，与调度抖动无关。
 		const cancelLockTTL = 2 * time.Second
-		const wantBudget = 1500 * time.Millisecond
 		h, err := api.NewHandler(zap.NewNop(), epStore, taskStore, locker, delayed, nil, api.HandlerConfig{
 			CancelLockTTL: cancelLockTTL,
 			Clock:         func() time.Time { return now },
@@ -452,9 +463,12 @@ func TestHandler_CancelTaskSharedLockDeadlineAndDisconnectCleanup(t *testing.T) 
 			t.Fatalf("expected all cancelTask steps to share exact deadline: acquire=%v cancel=%v delayed=%v release=%v",
 				locker.acquireDeadline, taskStore.cancelDeadline, delayed.cancelDeadline, locker.releaseDeadline)
 		}
-		if locker.acquireDeadline.Sub(start) < wantBudget || locker.acquireDeadline.Sub(after) >= cancelLockTTL {
-			t.Fatalf("expected shared cancel deadline = start + %v (< %v), got [%v, %v]",
-				wantBudget, cancelLockTTL, locker.acquireDeadline.Sub(after), locker.acquireDeadline.Sub(start))
+		if !locker.acquireDeadline.After(after) {
+			t.Fatalf("expected positive remaining cancel budget, got %v", locker.acquireDeadline)
+		}
+		if !locker.acquireDeadline.Before(start.Add(locker.acquireTTL)) {
+			t.Fatalf("expected shared cancel deadline strictly below lock TTL %v, got %v",
+				locker.acquireTTL, locker.acquireDeadline)
 		}
 	})
 

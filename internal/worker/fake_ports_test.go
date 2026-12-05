@@ -189,12 +189,12 @@ func (l *fakeLocker) AcquireExecutionLock(ctx context.Context, taskID uuid.UUID,
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.acquireDeadline, l.acquireHasDeadline = ctx.Deadline()
+	l.acquireTTL = ttl
 	if _, exists := l.held[taskID]; exists {
 		return "", false, nil
 	}
 	token := uuid.NewString()
 	l.held[taskID] = token
-	l.acquireTTL = ttl
 	return token, true, nil
 }
 
