@@ -442,6 +442,318 @@ func (h *flowHarness) listTasks(rawQuery string) []taskResp {
 	return out.Items
 }
 
+// snapshotTask 读取任务的持久化快照（状态、尝试计数与完成时间），用于对照终态是否分毫未动。
+func (h *flowHarness) snapshotTask(id uuid.UUID) domain.Task {
+	h.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	task, err := h.pgStore.GetTask(ctx, id)
+	if err != nil {
+		h.t.Fatalf("GetTask(%s) failed: %v", id, err)
+	}
+	return task
+}
+
+// recordedDelivery 逐笔记录下游靶场收到的一次投递请求：到达时刻按接收顺序追加，
+// 原始 []byte 报文、完整 Header、HMAC 验签结果与 X-Ferry-Attempt 全部留存供账本断言。
+type recordedDelivery struct {
+	TaskID         uuid.UUID
+	AttemptNo      int
+	RawBody        []byte
+	Header         http.Header
+	SignatureValid bool
+	ReceivedAt     time.Time
+}
+
+// deliveryRecorder 线程安全的按序逐笔记录下游靶场。
+// respond 钩子按本次记录与原始请求决定响应（如慢路径先睡后 200、合同路径恒 400）；为 nil 时统一返回 200。
+type deliveryRecorder struct {
+	mu            sync.Mutex
+	deliveries    []recordedDelivery
+	signingSecret string
+	respond       func(rec recordedDelivery, r *http.Request, w http.ResponseWriter)
+}
+
+func newDeliveryRecorder(signingSecret string) *deliveryRecorder {
+	return &deliveryRecorder{signingSecret: signingSecret}
+}
+
+// Handler 返回可直接挂到 httptest.Server 的靶场入口。
+func (r *deliveryRecorder) Handler() http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		taskID, idErr := uuid.Parse(req.Header.Get("X-Ferry-Task-ID"))
+		if idErr != nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		attempt, _ := strconv.Atoi(req.Header.Get("X-Ferry-Attempt"))
+		ts, _ := strconv.ParseInt(req.Header.Get("X-Ferry-Timestamp"), 10, 64)
+		signatureValid := false
+		if r.signingSecret != "" {
+			signatureValid = domain.VerifyPayloadSignature(r.signingSecret, req.Header.Get("X-Ferry-Signature"), ts, body)
+		}
+
+		rec := recordedDelivery{
+			TaskID:         taskID,
+			AttemptNo:      attempt,
+			RawBody:        body,
+			Header:         req.Header.Clone(),
+			SignatureValid: signatureValid,
+			ReceivedAt:     time.Now().UTC(),
+		}
+		r.mu.Lock()
+		r.deliveries = append(r.deliveries, rec)
+		r.mu.Unlock()
+
+		if r.respond != nil {
+			r.respond(rec, req, w)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+// hits 返回指定任务在靶场的命中次数。
+func (r *deliveryRecorder) hits(taskID uuid.UUID) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := 0
+	for _, d := range r.deliveries {
+		if d.TaskID == taskID {
+			count++
+		}
+	}
+	return count
+}
+
+// deliveriesFor 按接收顺序返回指定任务的全部靶场命中快照。
+func (r *deliveryRecorder) deliveriesFor(taskID uuid.UUID) []recordedDelivery {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []recordedDelivery
+	for _, d := range r.deliveries {
+		if d.TaskID == taskID {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// assertTaskFidelity 逐笔校验指定任务的靶场保真：原始 JSON 字节与落盘载荷逐字节相等、
+// HMAC-SHA256 签名 100% 合法（配置密钥的靶场）、X-Ferry-Task-ID 与 X-Ferry-Attempt 系统头齐全。
+func (r *deliveryRecorder) assertTaskFidelity(t *testing.T, task domain.Task) {
+	t.Helper()
+	for _, d := range r.deliveriesFor(task.ID) {
+		if d.TaskID != task.ID {
+			t.Fatalf("delivery record task id mismatch: got %s want %s", d.TaskID, task.ID)
+		}
+		if !bytes.Equal(d.RawBody, task.Payload) {
+			t.Fatalf("task %s attempt %d raw payload bytes drifted: got %q want %q", task.ID, d.AttemptNo, d.RawBody, task.Payload)
+		}
+		if r.signingSecret != "" && !d.SignatureValid {
+			t.Fatalf("task %s attempt %d HMAC signature verification failed", task.ID, d.AttemptNo)
+		}
+		if d.Header.Get("X-Ferry-Task-ID") != task.ID.String() || d.Header.Get("X-Ferry-Attempt") == "" {
+			t.Fatalf("task %s attempt %d missing X-Ferry system headers: %v", task.ID, d.AttemptNo, d.Header)
+		}
+	}
+}
+
+// openRawPG 打开测试隔离库的 database/sql 直连，供窄列 SQL 断言；t.Cleanup 负责关闭。
+func (h *flowHarness) openRawPG(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("pgx", h.pgDSN)
+	if err != nil {
+		t.Fatalf("open raw pg conn: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+// assertQuiesced 校验静止收敛不变量：带超时条件轮询确认无滞留活跃任务（PENDING/RETRYING 为 0）、
+// PG outbox == 0、Redis ferry:delayed 与 ferry:delayed:lease 基数 == 0、无残留执行锁。
+// 停止新任务写入后调用：Reconciler 周期对账会把任何遗漏任务补回延迟池再消费，轮询窗口需覆盖
+// next_run_at + ReconcileGrace 与遗留执行锁 TTL 的自然过期。只查 ID/状态/时间/计数窄列，
+// 不轮询读取 payload/headers 大字段。
+func (h *flowHarness) assertQuiesced(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	db := h.openRawPG(t)
+
+	waitUntil(t, timeout, "cluster quiesces with zero residue", func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		var active, outboxRows int
+		if err := db.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM tasks WHERE status IN ('PENDING','RETRYING')",
+		).Scan(&active); err != nil {
+			return false
+		}
+		if active > 0 {
+			return false
+		}
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM outbox").Scan(&outboxRows); err != nil {
+			return false
+		}
+		if outboxRows > 0 {
+			return false
+		}
+
+		if h.rawRedis.ZCard(ctx, "ferry:delayed").Val() != 0 {
+			return false
+		}
+		if h.rawRedis.HLen(ctx, "ferry:delayed:lease").Val() != 0 {
+			return false
+		}
+		lockKeys, err := h.rawRedis.Keys(ctx, "ferry:lock:task:*").Result()
+		if err != nil || len(lockKeys) != 0 {
+			return false
+		}
+		return true
+	})
+}
+
+// attemptAuditRow 是 task_attempts 的窄列投影，供账本断言按轮次与序号核对。
+type attemptAuditRow struct {
+	ReplayCount int
+	AttemptNo   int
+	CreatedAt   time.Time
+}
+
+func (h *flowHarness) attemptRows(t *testing.T, db *sql.DB, taskID uuid.UUID) []attemptAuditRow {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rows, err := db.QueryContext(ctx,
+		"SELECT replay_count, attempt_no, created_at FROM task_attempts WHERE task_id = $1 ORDER BY created_at ASC, id ASC",
+		taskID,
+	)
+	if err != nil {
+		t.Fatalf("query task_attempts for %s: %v", taskID, err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+	var out []attemptAuditRow
+	for rows.Next() {
+		var row attemptAuditRow
+		if err := rows.Scan(&row.ReplayCount, &row.AttemptNo, &row.CreatedAt); err != nil {
+			t.Fatalf("scan task_attempts row for %s: %v", taskID, err)
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate task_attempts rows for %s: %v", taskID, err)
+	}
+	return out
+}
+
+// assertTaskFrozen 校验终态全字段不可逆：status / completed_at / attempt / replay_count /
+// next_run_at / last_error 落盘快照永不回退（对账、重投或并发取消都不得改写终态）。
+func assertTaskFrozen(t *testing.T, name string, snap, cur domain.Task) {
+	t.Helper()
+	if cur.Status != snap.Status {
+		t.Fatalf("%s status regressed: got %s want %s", name, cur.Status, snap.Status)
+	}
+	if cur.Attempt != snap.Attempt {
+		t.Fatalf("%s attempt changed: got %d want %d", name, cur.Attempt, snap.Attempt)
+	}
+	if cur.ReplayCount != snap.ReplayCount {
+		t.Fatalf("%s replay_count changed: got %d want %d", name, cur.ReplayCount, snap.ReplayCount)
+	}
+	if !cur.NextRunAt.Equal(snap.NextRunAt) {
+		t.Fatalf("%s next_run_at changed: got %v want %v", name, cur.NextRunAt, snap.NextRunAt)
+	}
+	if cur.LastError != snap.LastError {
+		t.Fatalf("%s last_error changed: got %q want %q", name, cur.LastError, snap.LastError)
+	}
+	if (snap.CompletedAt == nil) != (cur.CompletedAt == nil) {
+		t.Fatalf("%s completed_at presence changed: snap=%v cur=%v", name, snap.CompletedAt, cur.CompletedAt)
+	}
+	if snap.CompletedAt != nil && !cur.CompletedAt.Equal(*snap.CompletedAt) {
+		t.Fatalf("%s completed_at changed: got %v want %v", name, *cur.CompletedAt, *snap.CompletedAt)
+	}
+}
+
+// assertLayerOneAttemptBounds 第一层账本底线：task_attempts 每行满足
+// 1 <= attempt_no <= max_attempts（允许脑裂同号重复，主表同版本 CAS 至多生效一次）。
+func assertLayerOneAttemptBounds(t *testing.T, task domain.Task, rows []attemptAuditRow) {
+	t.Helper()
+	for _, row := range rows {
+		if row.AttemptNo < 1 || row.AttemptNo > task.MaxAttempts {
+			t.Fatalf("task %s has attempt row out of bounds: replay=%d attempt_no=%d max=%d",
+				task.ID, row.ReplayCount, row.AttemptNo, task.MaxAttempts)
+		}
+	}
+}
+
+// arrivalGate 是第二层确定性对账的单次到达门禁：该次投递不得早于 NotBefore - Tolerance。
+type arrivalGate struct {
+	NotBefore time.Time
+	Tolerance time.Duration
+}
+
+// assertDeterministicLedger 第二层（无故障确定性路径）精确对账：
+// 靶场命中数 == task_attempts 行数，末轮命中数 == task.attempt；
+// 按 replay_count 分轮（轮次从 0 连续递增），单轮 attempt_no 按 1..N 严格连续无重号，
+// 每轮命中按接收顺序与该轮投递逐一对齐；第 i 次命中（全局按接收顺序）不早于 gates[i] 门禁。
+func (h *flowHarness) assertDeterministicLedger(t *testing.T, rec *deliveryRecorder, db *sql.DB, taskID uuid.UUID, gates []arrivalGate) {
+	t.Helper()
+	task := h.snapshotTask(taskID)
+	rows := h.attemptRows(t, db, taskID)
+	deliveries := rec.deliveriesFor(taskID)
+
+	if hits := len(deliveries); hits != len(rows) {
+		t.Fatalf("task %s ledger mismatch: hits=%d attempts=%d", taskID, hits, len(rows))
+	}
+
+	// 按 replay_count 分轮；轮内行按 created_at 升序即投递顺序，attempt_no 严格 1..N 无重号。
+	rounds := make(map[int][]attemptAuditRow)
+	var maxRound int
+	for _, row := range rows {
+		rounds[row.ReplayCount] = append(rounds[row.ReplayCount], row)
+		maxRound = max(maxRound, row.ReplayCount)
+	}
+	if len(rounds) != maxRound+1 {
+		t.Fatalf("task %s replay rounds not consecutive: %v", taskID, rounds)
+	}
+
+	// 每轮命中按接收顺序与该轮 attempt 行逐一对齐：每轮 hits == rows，末轮另核 task.attempt。
+	var hitIdx int
+	for round := range maxRound + 1 {
+		roundRows := rounds[round]
+		for i, row := range roundRows {
+			if row.AttemptNo != i+1 {
+				t.Fatalf("task %s round %d attempt_no sequence broken at index %d: %v", taskID, round, i, roundRows)
+			}
+		}
+		for i, row := range roundRows {
+			if d := deliveries[hitIdx+i]; d.AttemptNo != row.AttemptNo {
+				t.Fatalf("task %s round %d delivery %d attempt header mismatch: got %d want %d", taskID, round, i, d.AttemptNo, row.AttemptNo)
+			}
+		}
+		if round == task.ReplayCount && len(roundRows) != task.Attempt {
+			t.Fatalf("task %s final round ledger mismatch: round hits=%d task.attempt=%d", taskID, len(roundRows), task.Attempt)
+		}
+		hitIdx += len(roundRows)
+	}
+
+	if len(gates) != len(deliveries) {
+		t.Fatalf("task %s provided %d arrival gates for %d deliveries", taskID, len(gates), len(deliveries))
+	}
+	for i, gate := range gates {
+		if deliveries[i].ReceivedAt.Before(gate.NotBefore.Add(-gate.Tolerance)) {
+			t.Fatalf("task %s delivery %d arrived %v before gate notBefore=%v (tolerance %v)",
+				taskID, i, gate.NotBefore.Sub(deliveries[i].ReceivedAt), gate.NotBefore, gate.Tolerance)
+		}
+	}
+}
+
 func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
