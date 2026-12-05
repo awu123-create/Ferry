@@ -85,7 +85,7 @@ func TestComputeRetryDelay_ExponentialLadderAndSaturation(t *testing.T) {
 	})
 
 	t.Run("retry_after_ignored_for_non_429_503_status", func(t *testing.T) {
-		got := domain.ComputeRetryDelay(domain.DeliveryResult{HTTPStatus: 500, RetryAfter: time.Hour, ErrorKind: domain.AttemptErrorHTTP5xx}, 1, policy, 0.5)
+		got := domain.ComputeRetryDelay(domain.DeliveryResult{HTTPStatus: 500, RetryAfter: ptrDuration(time.Hour), ErrorKind: domain.AttemptErrorHTTP5xx}, 1, policy, 0.5)
 		if got != 5*time.Second {
 			t.Fatalf("expected exponential 5s for 500 even with Retry-After set, got %v", got)
 		}
@@ -136,37 +136,50 @@ func TestComputeRetryDelay_ExponentialJitterBounds(t *testing.T) {
 
 func TestComputeRetryDelay_RetryAfterHint(t *testing.T) {
 	policy := domain.BackoffPolicy{Base: 5 * time.Second, Multiplier: 5, Cap: 30 * time.Minute, JitterRatio: 0.1, JitterCap: 30 * time.Second}
-	retryAfter := func(status int, hint time.Duration) domain.DeliveryResult {
+	retryAfter := func(status int, hint *time.Duration) domain.DeliveryResult {
 		return domain.DeliveryResult{HTTPStatus: status, RetryAfter: hint, ErrorKind: domain.AttemptErrorHTTP429}
 	}
 
 	t.Run("429_hint_within_cap_adds_positive_jitter_only", func(t *testing.T) {
-		got := domain.ComputeRetryDelay(retryAfter(429, 10*time.Second), 1, policy, 0)
+		got := domain.ComputeRetryDelay(retryAfter(429, ptrDuration(10*time.Second)), 1, policy, 0)
 		if got != 10*time.Second {
 			t.Fatalf("expected exact 10s hint at unit_rand=0, got %v", got)
 		}
-		got = domain.ComputeRetryDelay(retryAfter(429, 10*time.Second), 1, policy, math.Nextafter(1, 0))
+		got = domain.ComputeRetryDelay(retryAfter(429, ptrDuration(10*time.Second)), 1, policy, math.Nextafter(1, 0))
 		if got <= 10*time.Second || got >= 11*time.Second {
 			t.Fatalf("expected hint + [0, 1s) positive jitter, got %v", got)
 		}
 	})
 
 	t.Run("503_hint_capped_to_3600s_before_jitter", func(t *testing.T) {
-		got := domain.ComputeRetryDelay(retryAfter(503, 7200*time.Second), 1, policy, 0)
+		got := domain.ComputeRetryDelay(retryAfter(503, ptrDuration(7200*time.Second)), 1, policy, 0)
 		if got != 3600*time.Second {
 			t.Fatalf("expected hint capped to 3600s, got %v", got)
 		}
 		// 封顶后叠加 [0, min(3600s*0.1, 30s)) 正向零头且不做二次削平，防止触顶任务挤在同一毫秒。
-		got = domain.ComputeRetryDelay(retryAfter(503, 7200*time.Second), 1, policy, math.Nextafter(1, 0))
+		got = domain.ComputeRetryDelay(retryAfter(503, ptrDuration(7200*time.Second)), 1, policy, math.Nextafter(1, 0))
 		if got <= 3600*time.Second || got >= 3630*time.Second {
 			t.Fatalf("expected capped hint + [0, 30s) positive jitter, got %v", got)
 		}
 	})
 
-	t.Run("zero_hint_falls_back_to_exponential", func(t *testing.T) {
-		got := domain.ComputeRetryDelay(retryAfter(429, 0), 1, policy, 0.5)
+	t.Run("nil_hint_falls_back_to_exponential", func(t *testing.T) {
+		got := domain.ComputeRetryDelay(retryAfter(429, nil), 1, policy, 0.5)
 		if got != 5*time.Second {
-			t.Fatalf("expected exponential 5s fallback, got %v", got)
+			t.Fatalf("expected exponential 5s fallback for nil hint, got %v", got)
 		}
 	})
+
+	t.Run("zero_hint_requeues_with_zero_wait", func(t *testing.T) {
+		for _, unitRand := range []float64{0, 0.5, math.Nextafter(1, 0)} {
+			got := domain.ComputeRetryDelay(retryAfter(429, ptrDuration(0)), 1, policy, unitRand)
+			if got != 0 {
+				t.Fatalf("expected zero wait for &0 hint (jitter floor is 0), got %v", got)
+			}
+		}
+	})
+}
+
+func ptrDuration(d time.Duration) *time.Duration {
+	return &d
 }

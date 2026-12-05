@@ -101,8 +101,13 @@ func (r *bgRunner) stop() {
 }
 
 type flowHarness struct {
-	t        *testing.T
-	pgStore  *pg.Store
+	t       *testing.T
+	pgStore *pg.Store
+	// pgDSN 是隔离库的直连 DSN，供用例以 database/sql 直查底层表做精确断言。
+	pgDSN string
+	// topic 与 groupID 记录本 harness 的 Kafka 就绪 Topic 与消费组，供用例经 kadm 校验消费组位移。
+	topic    string
+	groupID  string
 	redisCli *redis.Client
 	// rawRedis 是测试专用的裸 go-redis 连接（同一地址、密码与 DB 15），
 	// 供用例直接读改延迟池、租约与服务器时钟；生产适配器不再暴露底层客户端。
@@ -121,10 +126,16 @@ type flowHarness struct {
 
 func newFlowHarness(t *testing.T) *flowHarness {
 	t.Helper()
-	return newFlowHarnessWithBackoff(t, domain.BackoffPolicy{})
+	return newFlowHarnessWithOptions(t, domain.BackoffPolicy{}, 2)
 }
 
 func newFlowHarnessWithBackoff(t *testing.T, backoff domain.BackoffPolicy) *flowHarness {
+	t.Helper()
+	return newFlowHarnessWithOptions(t, backoff, 2)
+}
+
+// newFlowHarnessWithOptions 按指定就绪 Topic 分区数构造 harness；单分区用例依赖同分区内严格有序。
+func newFlowHarnessWithOptions(t *testing.T, backoff domain.BackoffPolicy, partitions int32) *flowHarness {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping end-to-end integration test in -short mode")
@@ -134,7 +145,7 @@ func newFlowHarnessWithBackoff(t *testing.T, backoff domain.BackoffPolicy) *flow
 	defer cancel()
 
 	// 按 LIFO 逆序逐项注册清理：后启动的组件先停，最后清理并销毁临时库。
-	pgStore, cleanupPG := openIsolatedPG(t, ctx)
+	pgStore, pgDSN, cleanupPG := openIsolatedPG(t, ctx)
 	t.Cleanup(cleanupPG)
 
 	redisAddr, redisPassword, redisDB := resolveIntegrationRedisEnv(t)
@@ -178,7 +189,7 @@ func newFlowHarnessWithBackoff(t *testing.T, backoff domain.BackoffPolicy) *flow
 	if err := producer.Ping(ctx); err != nil {
 		t.Fatalf("connect test kafka %v (run `make up` first): %v", brokers, err)
 	}
-	if err := producer.EnsureTopic(ctx, 2); err != nil {
+	if err := producer.EnsureTopic(ctx, partitions); err != nil {
 		t.Fatalf("EnsureTopic %s failed: %v", topic, err)
 	}
 	t.Cleanup(func() {
@@ -261,6 +272,9 @@ func newFlowHarnessWithBackoff(t *testing.T, backoff domain.BackoffPolicy) *flow
 	h := &flowHarness{
 		t:                t,
 		pgStore:          pgStore,
+		pgDSN:            pgDSN,
+		topic:            topic,
+		groupID:          groupID,
 		redisCli:         redisCli,
 		rawRedis:         rawRedis,
 		producer:         producer,
@@ -440,7 +454,7 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() boo
 	t.Fatalf("timed out after %v waiting for: %s", timeout, desc)
 }
 
-func openIsolatedPG(t *testing.T, ctx context.Context) (*pg.Store, func()) {
+func openIsolatedPG(t *testing.T, ctx context.Context) (*pg.Store, string, func()) {
 	t.Helper()
 	baseDSN := strings.TrimSpace(os.Getenv("FERRY_TEST_PG_DSN"))
 	if baseDSN == "" {
@@ -483,7 +497,7 @@ func openIsolatedPG(t *testing.T, ctx context.Context) (*pg.Store, func()) {
 		t.Fatalf("run migrations: %v", err)
 	}
 
-	return store, func() {
+	return store, parsed.String(), func() {
 		_ = store.Close()
 		dropPGDatabase(adminDB, dbName)
 		_ = adminDB.Close()
